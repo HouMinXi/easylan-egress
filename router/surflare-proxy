@@ -249,6 +249,32 @@ if jq --argjson T "$TOLERANCE" --arg I "$INTERVAL" --arg D "$INJECT_DOMAINS" --a
     else $cfg end
   | .route.rules[-1].outbound = $vpn
   | .route.final = $vpn
+  # Loopback diagnostic inbound, independent of the dedicated-IP layer: a
+  # diagnostic port is most needed when that layer is off or broken. The
+  # closed-state equivalence check removes this one inbound before comparing
+  # everything else byte-for-byte with the legacy filter. Port 10800 is a tproxy listener: it only accepts
+  # flows the nft rules redirected, so pointing a SOCKS client at it
+  # hangs until timeout. That made a working tunnel look dead and drove
+  # needless node rotations. This port speaks SOCKS5 and HTTP CONNECT, so
+  # `curl --socks5-hostname 127.0.0.1:10808 <url>` answers whether the
+  # tunnel really carries traffic. Loopback only: the LAN keeps using the
+  # tproxy path, and no credentials are exposed beyond the host.
+  # An existing diag-socks-in is left alone (idempotent re-runs); a port
+  # collision with anything else is warned about instead of silently
+  # leaving no way to probe the tunnel.
+  | if ([.inbounds[]? | select(.tag == "diag-socks-in")] | length) > 0 then
+      .
+    elif ([.inbounds[]? | select(.listen_port == 10808)] | length) > 0 then
+      . as $current |
+      ("surflare-proxy wrapper: WARN 10808 already bound by another inbound; diag-socks-in not added, direct SOCKS probe unavailable" | stderr | $current)
+    else
+      .inbounds += [{
+        "type": "mixed",
+        "tag": "diag-socks-in",
+        "listen": "127.0.0.1",
+        "listen_port": 10808
+      }]
+    end
   # Dedicated-IP egress layer (EXIT_VIA_DED=1): append a socks outbound
   # to the dedicated exit.  Arrival path is the DED_VIA knob in
   # ded-exit.conf: "direct" dials the socks server over the WAN
