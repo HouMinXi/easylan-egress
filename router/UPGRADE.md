@@ -40,6 +40,29 @@ the upgrade is the worst day to rediscover it.
 4. Health: `/etc/init.d/surflare-watchdog status`, `nft list tables`,
    `netstat -ltn | grep 10800`, egress country, `dmesg | grep -i error`.
 
+## Recovering an incomplete direct-file reinstall
+
+The reinstall tool copies files in place; it does not create a bundle release,
+backup or rollback snapshot. A copy or chmod failure exits nonzero before
+service enrolment and restart, but files already copied remain changed.
+Enrolment can also partially succeed, and a failed restart does not prove that
+no service started. `--no-restart` skips only the watchdog restart, not
+service enrolment, cron changes or the tuning commands.
+
+Keep the failure output and identify the first `MISSING IN TREE` or `FAILED`
+line. Restore the missing local payload or resolve the reported remote copy,
+permission or service failure. From the same complete checkout, repeat the
+reinstall with the same explicit `--remote` and `--mode`, adding `--no-restart`.
+Proceed only when it exits zero and the drift check for that host and mode
+reports every listed file as `match`. Until then, do not manually start or
+restart the watchdog or treat the partial file set as usable. After those
+checks, use the authorized restart and health checks for the installed session
+mode; the legacy port-10800 check above applies to vendor mode only.
+
+Bundle `--rollback` cannot undo direct file copies. Reverting a direct install
+requires a complete known-good source version and the same reinstall/check
+sequence; retain site-specific configuration separately as described above.
+
 ## What a major jump changes that a minor one does not
 
 - **The packet steering implementation.** With `packet_steering=0` the 24.10

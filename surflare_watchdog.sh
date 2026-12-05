@@ -118,17 +118,25 @@ _read_session_mode() {
 				val = unwrap_val(substr(line, 6))
 				if (val !~ /^(rule|global)$/) { bad = 1; exit }
 				mode = val
+				mode_fields++
 				next
 			}
 			if (line ~ /^SESSION_MODE=/) {
 				val = unwrap_val(substr(line, 14))
-				if (val == "surflare" || val == "retired") { sess = val; next }
+				if (val == "surflare" || val == "retired") {
+					sess = val
+					session_fields++
+					next
+				}
 				bad = 1; exit
 			}
 			bad = 1; exit
 		}
 		END {
-			if (want == "mode") {
+			if (want == "policy") {
+				if (!bad && mode_fields == 1 && session_fields == 1)
+					print mode, sess
+			} else if (want == "mode") {
 				if (!bad && mode != "") print mode
 			} else {
 				print (bad ? "unknown" : sess)
@@ -379,11 +387,11 @@ else
 #   flock         -> util-linux   (all major distros)
 #   surflare/surflare-proxy -> from surflare installation
 # Note: nm-online is optional (NetworkManager package); falls back to sleep 15s.
-# --teardown is what the init script calls to clean up after a broken install,
-# which is exactly when a dependency is likely to be gone; it needs nft and ip
-# and nothing else, so it is not gated here.
+# --teardown is called even after a broken install. Skip the daemon's
+# dependency gate here; teardown reports failures in its own prerequisites.
 if [ "${1:-}" != "--teardown" ]; then
-		if [ "${1:-}" != "--teardown-all" ] && [ "${1:-}" != "--retire-session" ]; then
+		if [ "${1:-}" != "--teardown-all" ] && [ "${1:-}" != "--retire-session" ] &&
+			[ "${1:-}" != "--dns-transition" ]; then
 			if [ "${SESSION_MODE:-surflare}" = "unknown" ]; then
 				echo "<3>surflare_watchdog: invalid SESSION_MODE in ${MODE_CONF}, refusing to start" >/dev/kmsg 2>/dev/null || true
 				echo "surflare_watchdog: invalid SESSION_MODE in ${MODE_CONF}, refusing to start" >&2
@@ -420,7 +428,7 @@ _enforce_singleton() {
 	# while the daemon is still alive and holding this lock; refusing it here
 	# would make the request impossible.
 	case "${1:-}" in
-	--teardown | --teardown-all) return 0 ;;
+	--teardown | --teardown-all | --dns-transition) return 0 ;;
 	esac
 	local lock="${_SINGLETON_LOCK:-/run/surflare_watchdog.singleton.lock}"
 	local pidfile="${_SINGLETON_PIDFILE:-/run/surflare_watchdog.pid}"
@@ -4547,32 +4555,188 @@ _ensure_surflare_control_ks() {
 	fi
 }
 
-# Ensure dns_enforce table exists.  Idempotent: skips if already present.
-# Extracted from _install_killswitch so it runs even when the killswitch
-# survives a restart (the reuse path skips _install_killswitch entirely).
-_ensure_dns_enforce() {
-	[ "$PLATFORM" = "router" ] || return 0
-	nft list table ip dns_enforce >/dev/null 2>&1 && return 0
-	# fib daddr type local covers all dnsmasq listen addresses without
-	# hardcoding IPs.  Router-originated DNS is unaffected (no iifname
-	# "br-lan" match on locally generated packets).  Silent reject only;
-	# dns-bypass logging removed (it was DNS hygiene noise, not IP leak).
-	if nft -f - <<'DNS_EOF'
-table ip dns_enforce {
-	set vpn_bypass { type ipv4_addr; }
-	chain prerouting {
-		type filter hook prerouting priority mangle - 20; policy accept;
-		iifname "br-lan" meta l4proto { tcp, udp } th dport 53 ip saddr @vpn_bypass accept
-		iifname "br-lan" meta l4proto { tcp, udp } th dport 53 fib daddr type local accept
-		iifname "br-lan" meta l4proto { tcp, udp } th dport 53 reject with icmp port-unreachable
-	}
-}
-DNS_EOF
-	then
-		log "DNS enforcement armed: LAN bypass DNS rejected"
-	else
-		log "WARN: DNS enforcement table load failed"
+# Use the existing nft ownership lock across read, change and readback.
+# The single-command nft_apply_locked wrapper cannot span this transaction.
+_dns_policy_locked() (
+	[ ! -e /proc/self/fd/8 ] || return 70
+	command -v flock >/dev/null 2>&1 || return 70
+	if ! true 2>/dev/null >>"$NFT_LOCK_FILE"; then
+		log 'ERROR: cannot open DNS policy lock'
+		return 70
 	fi
+	trap 'exit 70' EXIT
+	exec 8>>"$NFT_LOCK_FILE"
+	trap - EXIT
+	local rc=0
+	flock -n 8 || rc=$?
+	case "$rc" in
+	0) "$@" ;;
+	1) log 'WARN: DNS policy lock busy'; return 75 ;;
+	*) log 'ERROR: cannot acquire DNS policy lock'; return 70 ;;
+	esac
+)
+
+_dns_enforce_family() {
+	local selection
+	# Laptop cleanup needs no router mode file when there is no DNS table.
+	if [ "$PLATFORM" = laptop ] && [ "${1:-}" = '[]' ]; then
+		return 0
+	fi
+	selection=$(_read_session_mode "$MODE_CONF" policy) || return 1
+	if [ "$selection" != "$MODE $SESSION_MODE" ]; then
+		log 'WARN: DNS policy selection unknown or changed; no write'
+		return 1
+	fi
+	case "$SESSION_MODE" in
+	surflare) printf ip ;;
+	retired) printf inet ;;
+	*) return 1 ;;
+	esac
+}
+
+# The same rule schema is used for create and readback, with no set elements
+# in the comparison. Keep its order: bypass and local DNS before rejection.
+_dns_enforce_schema() {
+	jq -nc --arg family "$1" '
+		def match($left; $right): {match: {op: "==", left: $left, right: $right}};
+		def setdef($name; $type): {set: {family: $family, table: "dns_enforce",
+			name: $name, type: $type}};
+		def rule($tail): {rule: {family: $family, table: "dns_enforce",
+			chain: "prerouting", expr: [match({meta: {key: "iifname"}}; "br-lan"),
+			match({meta: {key: "l4proto"}}; {set: [6,17]}),
+			match({payload: {protocol: "th", field: "dport"}}; 53)] + $tail}};
+		def bypass($proto; $name): rule([match({payload: {protocol: $proto,
+			field: "saddr"}}; "@" + $name), {accept: null}]);
+		[{table: ({family: $family, name: "dns_enforce"} +
+			(if $family == "inet" then {comment: "surflare-watchdog DNS enforcement"}
+			else {} end))},
+		 {chain: {family: $family, table: "dns_enforce", name: "prerouting",
+			type: "filter", hook: "prerouting", prio: -170, policy: "accept"}},
+		 setdef("vpn_bypass"; "ipv4_addr")]
+		+ (if $family == "inet" then [setdef("vpn_bypass6"; "ipv6_addr")] else [] end)
+		+ [bypass("ip"; "vpn_bypass")]
+		+ (if $family == "inet" then [bypass("ip6"; "vpn_bypass6")] else [] end)
+		+ [rule([match({fib: {result: "type", flags: ["daddr"]}}; "local"), {accept: null}]),
+		   rule([{reject: {type: (if $family == "inet" then "icmpx" else "icmp" end),
+				expr: "port-unreachable"}}])]
+	'
+}
+
+_dns_enforce_handle() {
+	local family=$1 schema=$2 observed
+	# Omit live elements and keep protocol IDs independent of /etc/protocols.
+	case "$family" in
+	ip) observed=$(timeout -k 1 5 nft -j -t -p list table ip dns_enforce) ;;
+	inet) observed=$(timeout -k 1 5 nft -j -t -p list table inet dns_enforce) ;;
+	*) return 1 ;;
+	esac || return 1
+	jq -er --argjson expected "$schema" '
+		[.nftables[] | select(has("metainfo") | not)] as $live
+		| if ($live | map(del(.[] | .handle))) == $expected then
+			$live[0].table.handle | numbers | select(. > 0 and . == floor)
+		  else empty end
+	' <<<"$observed"
+}
+
+_dns_enforce_families() {
+	jq -ce '[.nftables[].table // empty |
+		select(.name == "dns_enforce") | .family]' <<<"$1"
+}
+
+# Bypass refresh must not populate a conflicting or site-owned table.
+_dns_bypass_family() {
+	local families family schema
+	families=$(_dns_enforce_families "$1") || return 1
+	[ "$families" != '[]' ] || return 0
+	family=$(_dns_enforce_family "$families") || return 1
+	[ "$families" = "[\"$family\"]" ] || return 1
+	schema=$(_dns_enforce_schema "$family") || return 1
+	_dns_enforce_handle "$family" "$schema" >/dev/null || return 1
+	printf '%s\n' "$family"
+}
+
+_remove_dns_enforce_locked() {
+	local listing present family schema handle
+	listing=$(timeout -k 1 5 nft -j list tables) || return 1
+	present=$(_dns_enforce_families "$listing") || return 1
+	[ "$present" != '[]' ] || return 0
+	family=$(_dns_enforce_family "$present") || return 1
+	if [ "$present" != "[\"$family\"]" ]; then
+		log 'WARN: conflicting DNS enforcement table; teardown refused'
+		return 1
+	fi
+	schema=$(_dns_enforce_schema "$family") || return 1
+	if ! handle=$(_dns_enforce_handle "$family" "$schema"); then
+		log 'WARN: DNS enforcement ownership unverified; teardown refused'
+		return 1
+	fi
+	# Delete the object read above, not a new table with the same name.
+	timeout -k 1 5 nft delete table "$family" handle "$handle" || return 1
+	listing=$(timeout -k 1 5 nft -j list tables) || return 1
+	present=$(_dns_enforce_families "$listing") || return 1
+	[ "$present" = '[]' ]
+}
+
+_ensure_dns_enforce_locked() {
+	local family schema listing present batch
+	family=$(_dns_enforce_family) || return 1
+	schema=$(_dns_enforce_schema "$family") || return 1
+	if ! listing=$(timeout -k 1 5 nft -j list tables) ||
+		! present=$(_dns_enforce_families "$listing"); then
+		log 'WARN: cannot read DNS enforcement tables'
+		return 1
+	fi
+	case "$present" in
+	"[\"$family\"]")
+		if _dns_enforce_handle "$family" "$schema" >/dev/null; then
+			return 0
+		fi
+		log "WARN: DNS enforcement $family table unreadable or incompatible; preserved"
+		return 1
+		;;
+	'[]') ;;
+	*)
+		# Changing families needs a separately authorized, guarded cutover.
+		log 'WARN: conflicting DNS enforcement table; guarded cutover required'
+		return 1
+		;;
+	esac
+	# create (not add) refuses to merge with a table which appeared after list.
+	batch=$(jq -c '{nftables: ([{create: .[0]}] + (.[1:] | map({add: .})))}' \
+		<<<"$schema") || return 1
+	if ! timeout -k 1 5 nft -j -f - <<<"$batch" >/dev/null ||
+		! _dns_enforce_handle "$family" "$schema" >/dev/null; then
+		log 'WARN: DNS enforcement write or readback failed'
+		return 1
+	fi
+	log "DNS enforcement armed ($family)"
+}
+
+_ensure_dns_enforce() {
+	[ "$PLATFORM" = router ] || return 0
+	_dns_policy_locked _ensure_dns_enforce_locked
+}
+
+_dns_transition_batch() {
+	# Called only by the transition coordinator with the policy lock inherited.
+	[ -e /proc/self/fd/8 ] || return 70
+	timeout -k 1 5 nft -j -f -
+}
+
+_dns_transition_locked() {
+	local schemas helper=/usr/local/lib/surflare/dns_transition.py
+	if [ -n "$BUNDLE_SELF_ROOT" ]; then
+		helper="${BUNDLE_SELF_ROOT}${helper}"
+	fi
+	[ "$PLATFORM" = router ] && [ -r "$helper" ] || return 1
+	schemas=$(jq -nc --argjson ip "$(_dns_enforce_schema ip)" \
+		--argjson inet "$(_dns_enforce_schema inet)" '{ip:$ip,inet:$inet}') || return 1
+	python3 -I -B "$helper" "$@" <<<"$schemas"
+}
+
+_dns_transition() {
+	[ "$#" -eq 2 ] || return 2
+	_dns_policy_locked _dns_transition_locked "$@"
 }
 
 # Ensure the surflare-proxy wrapper has the jq config patch.  surflare
@@ -6304,18 +6468,24 @@ _enter_storm_cooldown() {
 # An empty result is authoritative only after a successful read. dnsmasq
 # rewrites leases in place, so defer recent or visibly changing snapshots.
 # The standard epoch-based lease format uses zero for an infinite lease.
+_bypass_macs() {
+	local file=$1 before after macs
+	[ -f "$file" ] || return 1
+	before=$(stat -Lc '%d:%i:%s:%y:%z' "$file" 2>/dev/null) || return 1
+	macs=$(LC_ALL=C awk '
+		{sub(/\r$/, ""); sub(/#.*/, "")}
+		NF && $1 !~ /^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$/ {exit 1}
+		NF {print tolower($1)}
+	' "$file" 2>/dev/null) || return 1
+	after=$(stat -Lc '%d:%i:%s:%y:%z' "$file" 2>/dev/null) || return 1
+	[ "$before" = "$after" ] || return 1
+	printf '%s' "$macs"
+}
+
 _bypass_ipv4_desired() {
 	local mac_file=$1 macs="" leases=/dev/null before after now ips
 	if [ -n "$mac_file" ]; then
-		[ -f "$mac_file" ] || return 1
-		before=$(stat -Lc '%d:%i:%s:%y:%z' "$mac_file" 2>/dev/null) || return 1
-		macs=$(LC_ALL=C awk '
-			{sub(/\r$/, ""); sub(/#.*/, "")}
-			NF && $1 !~ /^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$/ {exit 1}
-			NF {print tolower($1)}
-		' "$mac_file" 2>/dev/null) || return 1
-		after=$(stat -Lc '%d:%i:%s:%y:%z' "$mac_file" 2>/dev/null) || return 1
-		[ "$before" = "$after" ] || return 1
+		macs=$(_bypass_macs "$mac_file") || return 1
 	fi
 	now=$(date +%s) || return 1
 	[[ $now =~ ^[0-9]+$ ]] || return 1
@@ -6374,17 +6544,20 @@ _bypass_ipv4_desired() {
 	printf '%s' "$ips"
 }
 
-_bypass_ipv4_members() {
-	local listing
-	listing=$(nft -j list set "$@" 2>/dev/null) || return 1
-	jq -er --arg family "$1" --arg table "$2" --arg name "$3" '
+_bypass_members() {
+	local type=$1 listing
+	shift
+	listing=$(timeout -k 1 5 nft -j list set "$@" 2>/dev/null) || return 1
+	jq -er --arg family "$1" --arg table "$2" --arg name "$3" --arg type "$type" '
 		[.nftables[].set | select(.family == $family and .table == $table
-			and .name == $name and .type == "ipv4_addr")]
+			and .name == $name and .type == $type)]
 		| if length == 1 then .[0] else error("set missing") end
 		| if has("elem") then .elem else [] end
 		| map(if type == "object" then .elem.val else . end
-			| if type == "string" and test("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
-			  then . else error("invalid IPv4 member") end)
+			| if type != "string" then error("invalid bypass member")
+			  elif $type == "ipv4_addr" and test("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$") then .
+			  elif $type == "ipv6_addr" and test("^[[:xdigit:]:.]+$") and contains(":") then .
+			  else error("invalid bypass address") end)
 		| unique | join(",")
 	' <<<"$listing" 2>/dev/null
 }
@@ -6395,16 +6568,23 @@ _bypass_ipv4_union() {
 }
 
 _reconcile_bypass_ipv4() {
+	_dns_policy_locked _reconcile_bypass_ipv4_locked
+}
+
+_bypass_table_names() {
+	jq -er '.nftables | map(.table // empty | .family + "/" + .name
+		| select(. == "inet/sw_lan_tproxy" or . == "inet/killswitch")) | join(" ")' \
+		<<<"$1" 2>/dev/null
+}
+
+_reconcile_bypass_ipv4_locked() {
 	local listing tables ingress source="" auto wanted mirrored current destination
-	local family table name want mac_file="" batch=""
+	local family table name want dns_family dns_rc=0 mac_file="" batch=""
 	local -a targets=('inet sw_lan_tproxy bypass_devices')
-	listing=$(nft -j list tables 2>/dev/null) || return 1
-	tables=$(jq -er '.nftables | map(.table // empty | .family + "/" + .name
-		| select(. == "inet/sw_lan_tproxy" or . == "inet/killswitch"
-			or . == "ip/dns_enforce")) | join(" ")' \
-		<<<"$listing" 2>/dev/null) || return 1
+	listing=$(timeout -k 1 5 nft -j list tables 2>/dev/null) || return 1
+	tables=$(_bypass_table_names "$listing") || return 1
 	[[ " $tables " == *" inet/sw_lan_tproxy "* ]] || return 0
-	ingress=$(_bypass_ipv4_members inet sw_lan_tproxy bypass_devices) || return 1
+	ingress=$(_bypass_members ipv4_addr inet sw_lan_tproxy bypass_devices) || return 1
 	if [[ -e "$BYPASS_LAN_MACS_FILE" || -L "$BYPASS_LAN_MACS_FILE" ]]; then
 		mac_file=$BYPASS_LAN_MACS_FILE
 	fi
@@ -6417,13 +6597,14 @@ _reconcile_bypass_ipv4() {
 		# sync dynamic bypass to the consumers.
 		wanted=$ingress
 	fi
-	auto=$(_bypass_ipv4_members inet sw_lan_tproxy auto_bypass) || return 1
+	auto=$(_bypass_members ipv4_addr inet sw_lan_tproxy auto_bypass) || return 1
 	mirrored=$(_bypass_ipv4_union "$wanted" "$auto") || return 1
 	if [[ " $tables " == *" inet/killswitch "* ]]; then
 		targets+=('inet killswitch bypass_src')
 	fi
-	if [[ " $tables " == *" ip/dns_enforce "* ]]; then
-		targets+=('ip dns_enforce vpn_bypass')
+	dns_family=$(_dns_bypass_family "$listing") || dns_rc=1
+	if [ -n "$dns_family" ]; then
+		targets+=("$dns_family dns_enforce vpn_bypass")
 	fi
 	for destination in "${targets[@]}"; do
 		read -r family table name <<<"$destination"
@@ -6431,7 +6612,7 @@ _reconcile_bypass_ipv4() {
 			current=$ingress
 			want=$wanted
 		else
-			current=$(_bypass_ipv4_members "$family" "$table" "$name") || return 1
+			current=$(_bypass_members ipv4_addr "$family" "$table" "$name") || return 1
 			want=$mirrored
 			if [ "$name" = bypass_src ] && [ -z "$mac_file$BYPASS_LAN_DEVICES" ]; then
 				# Keep manual forwarding exceptions while syncing manual ingress and dynamic bypass.
@@ -6447,137 +6628,103 @@ _reconcile_bypass_ipv4() {
 	if [ -n "$batch" ]; then
 		# Commit changed sets together. If a set disappears, retry
 		# from fresh reads on the next eligible tick.
-		nft_apply_locked 'IPv4 device bypass' nft -f - <<<"$batch" \
-			>/dev/null 2>&1 || return 1
+		timeout -k 1 5 nft -f - <<<"$batch" >/dev/null 2>&1 || return 1
 	fi
 	# Explicit refresh also needs to know when configured IPv4 sources
 	# reconciled cleanly (including empty-source revocation). Do not print addresses.
 	if [ -n "$mac_file$BYPASS_LAN_DEVICES" ]; then
 		printf 'resolved\n'
 	fi
+	return "$dns_rc"
 }
 
 _update_bypass_devices() {
-	local mac line resolved4
-	resolved4=$(_reconcile_bypass_ipv4) || log 'WARN: IPv4 device bypass refresh deferred'
-	nft list table inet sw_lan_tproxy >/dev/null 2>&1 || return 0
-	# IPv6: resolve bypass MACs to GUA addresses via neighbor table.
-	# Link-local (fe80::) excluded: tproxy only matches routable addresses.
-	local all_v6=""
-	if [ -f "$BYPASS_LAN_MACS_FILE" ]; then
-		while IFS= read -r line; do
-			mac=$(echo "$line" | awk '{print tolower($1)}' | tr -d '\r')
-			case "$mac" in '#'*|'') continue ;; esac
-			local _v6
-			# `ip -6 neigh show dev br-lan` is 4 fields (ADDR lladdr MAC
-			# STATE) so MAC is $3.  Without `dev` it is 6 fields and MAC
-			# is $5.  Match the lladdr token, not a column number.
-			_v6=$(ip -6 neigh show dev br-lan 2>/dev/null \
-				| awk -v m="$mac" 'BEGIN{m=tolower(m)} {
-					for (i=1; i<NF; i++)
-						if (tolower($i)=="lladdr" && tolower($(i+1))==m && $1 !~ /^[Ff][Ee]80/)
-							print $1
-				}')
-			[ -n "$_v6" ] && all_v6="${all_v6:+$all_v6,}$(echo "$_v6" | tr '\n' ',' | sed 's/,$//')"
-		done < "$BYPASS_LAN_MACS_FILE"
-	fi
-	# Keep sw_lan_tproxy/bypass_devices6 paired with killswitch/bypass_src6
-	# whenever IPv6 neighbors resolved or configured IPv4 sources reconciled cleanly.
-	if [ -n "$all_v6" ]; then
-		all_v6=$(printf '%s\n' "$all_v6" | tr ',' '\n' | awk 'NF && !seen[$0]++ {printf "%s%s", (c++ ? "," : ""), $0}')
-	fi
-	if [ -n "$all_v6$resolved4" ]; then
-		nft flush set inet sw_lan_tproxy bypass_devices6 2>/dev/null || true
-		if [ -n "$all_v6" ]; then
-			nft add element inet sw_lan_tproxy bypass_devices6 "{ $all_v6 }" 2>/dev/null || \
-				log "WARN: bypass_devices6 update failed (${all_v6})"
-		fi
-	fi
-
-	if [ -n "$all_v6$resolved4" ] && nft list table inet killswitch >/dev/null 2>&1; then
-		{
-			printf 'flush set inet killswitch bypass_src6\n'
-			if [ -n "$all_v6" ]; then
-				printf 'add element inet killswitch bypass_src6 { %s }\n' "$all_v6"
-			fi
-		} | nft -f - 2>/dev/null || true
-	fi
-	return 0
+	local resolved4
+	resolved4=$(_reconcile_bypass_ipv4) ||
+		log 'WARN: IPv4 device bypass refresh deferred'
+	_reconcile_bypass_ipv6 "$resolved4" ||
+		log 'WARN: IPv6 device bypass refresh deferred'
 }
 
 _reconcile_bypass_ipv6() {
-	local _live6 _want6 _all_live6 _mac _macs="" _hit _have6 _havek _ok6 _okk _pat _ws _hs _hk _ls _miss_t _miss_k _a
-	if { [ -f "$BYPASS_LAN_MACS_FILE" ] || [ -n "$BYPASS_LAN_DEVICES" ]; } &&
-		nft list table inet sw_lan_tproxy >/dev/null 2>&1; then
-		if [ -f "$BYPASS_LAN_MACS_FILE" ]; then
-			_macs=$(LC_ALL=C awk '
-				{sub(/\r$/, ""); sub(/#.*/, "")}
-				NF && $1 !~ /^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$/ {exit 1}
-				NF {print tolower($1)}
-			' "$BYPASS_LAN_MACS_FILE" 2>/dev/null) || return 0
-		fi
-		_have6=$(nft list set inet sw_lan_tproxy bypass_devices6 2>/dev/null) && _ok6=1 || _ok6=0
-		_havek=$(nft list set inet killswitch bypass_src6 2>/dev/null) && _okk=1 || _okk=0
-		_pat='([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(\.[0-9]{1,3}){0,4}'
-		_have6=$(printf '%s\n' "$_have6" | grep -oE "$_pat" || true)
-		_havek=$(printf '%s\n' "$_havek" | grep -oE "$_pat" || true)
-		_hs=$(echo "$_have6" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' || true)
-		_hk=$(echo "$_havek" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' || true)
-		if [ -z "$_macs" ]; then
-			[ -n "$_hs$_hk" ] && _update_bypass_devices
-			return 0
-		fi
-		_live6=$(ip -6 neigh show dev br-lan 2>/dev/null | awk '
-			tolower($1) ~ /^fe80/ { next }
-			{
-				line = " " toupper($0) " "
-				if (line !~ / (REACHABLE|STALE|DELAY|PROBE) /)
-					next
-				for (i = 1; i < NF; i++)
-					if (tolower($i) == "lladdr") addr[tolower($(i+1))] = addr[tolower($(i+1))] " " $1
-			}
-			END { for (m in addr) print m, addr[m] }' || true)
-		_want6=""
-		for _mac in $_macs; do
-			_hit=$(echo "$_live6" | awk -v m="$_mac" '$1==m{$1=""; print}')
-			[ -n "$_hit" ] && _want6="$_want6 $_hit"
-		done
-		_all_live6=$(echo "$_live6" | awk '{$1=""; print}')
-		_ws=$(echo "$_want6" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' || true)
-		_ls=$(echo "$_all_live6" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' || true)
-		for _a in $_hs $_hk; do
-			case " $_ls " in
-			*" $_a "*)
-				case " $_ws " in
-				*" $_a "*) ;;
-				*)
-					_update_bypass_devices
-					return 0
-					;;
-				esac
-				;;
-			esac
-		done
-		# Each set is filled on its own.  An address can be in the tproxy
-		# set and still missing from the killswitch set, and the forward
-		# chain rejects it there.
-		_miss_t=""
-		_miss_k=""
-		for _a in $_ws; do
-			case " $_hs " in *" $_a "*) ;; *) _miss_t="$_miss_t $_a" ;; esac
-			case " $_hk " in *" $_a "*) ;; *) _miss_k="$_miss_k $_a" ;; esac
-		done
-		if [ "$_ok6" = 1 ] && [ -n "$_miss_t" ]; then
-			log "bypass_devices6 missing $_miss_t"
-			nft add element inet sw_lan_tproxy bypass_devices6 \
-				"{ $(echo $_miss_t | tr ' ' ',') }" 2>/dev/null ||
-				log "WARN: bypass_devices6 add failed ($_miss_t)"
-		fi
-		if [ "$_okk" = 1 ] && [ -n "$_miss_k" ]; then
-			nft add element inet killswitch bypass_src6 \
-				"{ $(echo $_miss_k | tr ' ' ',') }" 2>/dev/null || true
+	_dns_policy_locked _reconcile_bypass_ipv6_locked "${1:-}"
+}
+
+_bypass_ipv6_neighbours() {
+	local listing
+	listing=$(ip -6 neigh show dev br-lan 2>/dev/null) || return 1
+	LC_ALL=C awk -v macs="$1" '
+		BEGIN {
+			n = split(macs, entries, "\n")
+			for (i = 1; i <= n; i++) allowed[entries[i]] = 1
+		}
+		{
+			addr = tolower($1)
+			if (addr ~ /^fe[89ab]/ || addr !~ /^[[:xdigit:]:.]+$/ || index(addr, ":") == 0)
+				next
+			if (toupper($NF) !~ /^(REACHABLE|STALE|DELAY|PROBE|PERMANENT)$/)
+				next
+			for (i = 1; i < NF; i++)
+				if (tolower($i) == "lladdr") {
+					print addr, (tolower($(i+1)) in allowed ? 1 : 0)
+					break
+				}
+		}' <<<"$listing"
+}
+
+_reconcile_bypass_ipv6_locked() {
+	local resolved4=$1 listing tables dns_family dns_rc=0 mac_file="" macs=""
+	local neighbours="" wanted current want destination family table name batch=""
+	local -a targets=()
+	listing=$(timeout -k 1 5 nft -j list tables 2>/dev/null) || return 1
+	tables=$(_bypass_table_names "$listing") || return 1
+	[[ " $tables " == *" inet/sw_lan_tproxy "* ]] || return 0
+	dns_family=$(_dns_bypass_family "$listing") || dns_rc=1
+	if [[ -e "$BYPASS_LAN_MACS_FILE" || -L "$BYPASS_LAN_MACS_FILE" ]]; then
+		mac_file=$BYPASS_LAN_MACS_FILE
+		macs=$(_bypass_macs "$mac_file") || return 1
+	fi
+	if [ -n "$macs" ]; then
+		neighbours=$(_bypass_ipv6_neighbours "$macs") || return 1
+	fi
+	wanted=$(jq -nr --arg observed "$neighbours" '
+		$observed | split("\n") | map(select(endswith(" 1")) | split(" ")[0])
+		| unique | join(",")') || return 1
+
+	if [ -n "$mac_file$BYPASS_LAN_DEVICES" ]; then
+		targets+=('inet sw_lan_tproxy bypass_devices6')
+		if [[ " $tables " == *" inet/killswitch "* ]]; then
+			targets+=('inet killswitch bypass_src6')
 		fi
 	fi
+	if [ "$dns_family" = inet ]; then
+		targets+=('inet dns_enforce vpn_bypass6')
+	fi
+	for destination in "${targets[@]}"; do
+		read -r family table name <<<"$destination"
+		current=$(_bypass_members ipv6_addr "$family" "$table" "$name") || return 1
+		want=$wanted
+		if [ "$name" != vpn_bypass6 ] && [ -n "$macs" ] && [ -z "$resolved4" ]; then
+			# Do not revoke quiet hosts from the LAN and forwarding sets on
+			# a periodic refill. DNS exceptions require a current MAC match.
+			want=$(jq -nr --arg current "$current" --arg wanted "$wanted" \
+				--arg neighbours "$neighbours" '
+				def ips: split(",") | map(select(length > 0));
+				($neighbours | split("\n") | map(select(endswith(" 0"))
+					| split(" ")[0])) as $revoked
+				| (($current | ips) - $revoked + ($wanted | ips)) | unique | join(",")'
+			) || return 1
+		fi
+		[ "$current" = "$want" ] && continue
+		batch+="flush set $destination"$'\n'
+		if [ -n "$want" ]; then
+			batch+="add element $destination { $want }"$'\n'
+		fi
+	done
+	if [ -n "$batch" ]; then
+		timeout -k 1 5 nft -f - <<<"$batch" >/dev/null 2>&1 || return 1
+	fi
+	return "$dns_rc"
 }
 
 
@@ -10233,6 +10380,12 @@ if [ "${_SOURCE_ONLY:-0}" -eq 1 ]; then
 	return 0 2>/dev/null || exit 0
 fi
 
+if [ "${1:-}" = --dns-transition ]; then
+	shift
+	_dns_transition "$@"
+	exit $?
+fi
+
 # === Wake hook mode (called by systemd-sleep with $1=pre|post) ===
 if [ "$1" = "pre" ]; then
 	exit 0 # Nothing to do before sleep
@@ -10371,10 +10524,13 @@ cleanup() {
 }
 
 _full_teardown() {
+	local dns_rc=0
+	# Only DNS removal needs its ownership transaction. A refused DNS step
+	# must not strand unrelated cleanup behind a bad selection or busy lock.
+	_dns_policy_locked _remove_dns_enforce_locked || dns_rc=$?
 	nft delete table inet killswitch 2>/dev/null
 	nft delete table inet cn_dns_direct 2>/dev/null
 	nft delete table inet sw_lan_tproxy 2>/dev/null
-	nft delete table ip dns_enforce 2>/dev/null
 	nft delete table inet surflare 2>/dev/null
 	nft delete table inet surflare_moat 2>/dev/null
 	while ip rule del fwmark 0x1 lookup 100 2>/dev/null; do :; done
@@ -10391,13 +10547,20 @@ _full_teardown() {
 	if ! _tables=$(nft list tables 2>/dev/null); then
 		return 1
 	fi
-	_left=$(printf '%s\n' "$_tables" | grep -cE 'table (inet killswitch|inet cn_dns_direct|inet sw_lan_tproxy|ip dns_enforce|inet surflare|inet surflare_moat)$') || true
+	_left=$(printf '%s\n' "$_tables" | grep -cE 'table (inet (killswitch|cn_dns_direct|sw_lan_tproxy|surflare|surflare_moat)|(ip|ip6|inet) dns_enforce)$') || true
 	[ "${_left:-0}" -eq 0 ] || return 1
-	return 0
+	return "$dns_rc"
 }
 
 _retire_session_body() {
-	SESSION_MODE="retired"
+	if [ "$PLATFORM" != router ] || ! _session_mode_is_retired; then
+		log 'WARN: --retire-session requires installed retired mode'
+		return 1
+	fi
+	if ! _ensure_dns_enforce; then
+		log 'WARN: --retire-session refused: DNS policy could not be verified'
+		return 1
+	fi
 	killall surflare-proxy 2>/dev/null 200>&- || true
 	killall sexpect 2>/dev/null 200>&- || true
 	killall -9 surflare 2>/dev/null 200>&- || true
@@ -10405,11 +10568,6 @@ _retire_session_body() {
 	if command -v _clear_zoro_restore_stamp >/dev/null 2>&1; then
 		_clear_zoro_restore_stamp
 	fi
-	_ensure_dns_enforce || true
-	nft list tables >/dev/null 2>&1 || {
-		log "ERROR: nftables unavailable during --retire-session"
-		return 1
-	}
 	_killswitch_armed=1
 	if _killswitch_needs_install || nft list table inet surflare_boot_lock >/dev/null 2>&1; then
 		_install_killswitch || return 1

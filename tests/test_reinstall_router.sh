@@ -10,16 +10,67 @@ fail=0
 ok() { echo "PASS: $*"; pass=$((pass + 1)); }
 bad() { echo "FAIL: $*"; fail=$((fail + 1)); }
 
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/scp" <<'EOS'
 #!/bin/bash
-printf 'scp %s\n' "$*" >> "$CALLS"
+set -eu
+printf 'scp %s\n' "$*" >>"$CALLS"
+[ -n "${REMOTE_FS:-}" ] || exit 0
+[ "$1" != -q ] || shift
+src=$1 dst=${2#*:}
+if [ "${FAIL_STEP:-}" = copy ] &&
+	[ "$dst" = /usr/local/lib/surflare/dns_transition.py ]; then
+	exit 1
+fi
+cp -- "$src" "$REMOTE_FS$dst"
 EOS
 cat > "$TMP/bin/ssh" <<'EOS'
 #!/bin/bash
-printf 'ssh %s\n' "$*" >> "$CALLS"
+set -eu
+printf 'ssh %s\n' "$*" >>"$CALLS"
+[ -n "${REMOTE_FS:-}" ] || exit 0
+[ "$1" != -n ] || shift
+shift
+cmd=$1
+umask "${REMOTE_UMASK:-022}"
+if [ "${FAIL_STEP:-}" = enrol ] &&
+	[ "$cmd" = '/etc/init.d/surflare-watchdog enable' ]; then
+	exit 1
+fi
+if [ "${FAIL_STEP:-}" = restart ] &&
+	[ "$cmd" = '/etc/init.d/surflare-watchdog restart' ]; then
+	exit 1
+fi
+# Honour a remote umask prefix only when the product actually sends it.
+case "$cmd" in
+'umask '*'; mkdir -p '*)
+	mask=${cmd%%;*}
+	umask "${mask#umask }"
+	cmd=${cmd#*; }
+	;;
+esac
+case "$cmd" in
+'mkdir -p '*)
+	path=${cmd#mkdir -p }
+	path=${path#\'} path=${path%\'}
+	if [ "${FAIL_STEP:-}" = mkdir ] &&
+		[ "$path" = /usr/local/lib/surflare ]; then
+		exit 1
+	fi
+	mkdir -p -- "$REMOTE_FS$path"
+	;;
+'chmod '*)
+	read -r _ mode path <<<"$cmd"
+	path=${path#\'} path=${path%\'}
+	if [ "${FAIL_STEP:-}" = chmod ] &&
+		[ "$path" = /usr/local/lib/surflare/dns_transition.py ]; then
+		exit 1
+	fi
+	chmod "$mode" -- "$REMOTE_FS$path"
+	;;
+esac
 EOS
 chmod +x "$TMP/bin/scp" "$TMP/bin/ssh"
 
@@ -91,5 +142,114 @@ else
 	bad "--no-restart still restarted something"
 fi
 
+# Transport doubles use real copies and chmods, never creating parents for scp.
+for route_mode in rule global; do
+	remote_fs="$TMP/root-$route_mode"
+	mkdir -p "$remote_fs"
+	: >"$TMP/calls"
+	rc=$(REMOTE_FS="$remote_fs" drive --mode "$route_mode" --no-restart)
+	landed=1
+	while IFS=: read -r local_path remote_path mode; do
+		[ -n "$local_path" ] || continue
+		case "$local_path" in \#*) continue ;; esac
+		local_path=${local_path//@MODE@/$route_mode}
+		if ! cmp -s "$local_path" "$remote_fs$remote_path" ||
+			[ "$(stat -c %a "$remote_fs$remote_path" 2>/dev/null)" != "$mode" ]; then
+			landed=0
+		fi
+	done <scripts/installed-files.list
+	if [ "$rc" -eq 0 ] && [ "$landed" -eq 1 ]; then
+		ok "$route_mode rebuild creates parents and lands all files with declared modes"
+	else
+		bad "$route_mode rebuild left missing or wrong-mode files (rc=$rc)"
+		cat "$TMP/out"
+	fi
+done
+
+for mask in 000 022 077; do
+	remote_fs="$TMP/mask-$mask"
+	mkdir -p "$remote_fs/etc/init.d"
+	chmod 700 "$remote_fs/etc/init.d"
+	: >"$TMP/calls"
+	rc=$(REMOTE_FS="$remote_fs" REMOTE_UMASK="$mask" drive --no-restart)
+	parents_ok=1
+	for path in usr usr/local usr/local/lib usr/local/lib/surflare; do
+		if [ "$(stat -c %a "$remote_fs/$path" 2>/dev/null)" != 755 ]; then
+			parents_ok=0
+		fi
+	done
+	if [ "$rc" -eq 0 ] && [ "$parents_ok" -eq 1 ] &&
+		[ "$(stat -c %a "$remote_fs/etc/init.d")" = 700 ]; then
+		ok "remote umask $mask creates safe parents without widening existing directories"
+	else
+		bad "remote umask $mask rebuild check failed (rc=$rc)"
+		for path in usr usr/local usr/local/lib usr/local/lib/surflare etc/init.d; do
+			observed=$(stat -c %a "$remote_fs/$path" 2>/dev/null) || observed=unreadable
+			printf '  %s mode=%s\n' "$path" "$observed"
+		done
+		cat "$TMP/out"
+	fi
+done
+
+for fault in mkdir copy chmod; do
+	remote_fs="$TMP/failed-$fault"
+	mkdir -p "$remote_fs"
+	: >"$TMP/calls"
+	rc=$(REMOTE_FS="$remote_fs" FAIL_STEP="$fault" drive)
+	if [ "$rc" -ne 0 ] && grep -q '^FAILED:' "$TMP/out"; then
+		ok "$fault failure is reported"
+	else
+		bad "$fault failure was accepted"
+	fi
+	if ! grep '^ssh ' "$TMP/calls" | grep -Ev ' (mkdir -p|chmod) ' >/dev/null; then
+		ok "$fault failure prevents enrolment and restart"
+	else
+		bad "$fault failure still ran service or enrolment commands"
+	fi
+	if [ "$fault" = mkdir ]; then
+		if grep '^scp ' "$TMP/calls" | grep -q '/usr/local/lib/surflare/dns_transition.py'; then
+			bad "copy was attempted after parent creation failed"
+		else
+			ok "parent creation failure prevents copying the helper"
+		fi
+	fi
+done
+
+for fault in enrol restart; do
+	remote_fs="$TMP/failed-$fault"
+	mkdir -p "$remote_fs"
+	: >"$TMP/calls"
+	rc=$(REMOTE_FS="$remote_fs" FAIL_STEP="$fault" drive)
+	if [ "$rc" -ne 0 ] && grep -q 'installation incomplete' "$TMP/out" &&
+		! grep -q 'nothing was started' "$TMP/out"; then
+		ok "$fault failure reports incomplete installation without a false no-start claim"
+	else
+		bad "$fault failure produced a misleading result"
+	fi
+	if [ "$fault" = enrol ]; then
+		if grep -q 'surflare-watchdog restart' "$TMP/calls"; then
+			bad "enrolment failure still restarted the watchdog"
+		else
+			ok "enrolment failure prevents restart"
+		fi
+	fi
+done
+
+# Missing input is tested in a private minimal tree, never in the checkout.
+mkdir -p "$TMP/missing/scripts"
+cp "$SUT" "$TMP/missing/scripts/surflare_reinstall_router.sh"
+printf '%s\n' 'missing-payload:/usr/local/sbin/missing-payload:755' \
+	>"$TMP/missing/scripts/installed-files.list"
+for option in --dry-run --no-restart; do
+	: >"$TMP/calls"
+	rc=$(SUT="$TMP/missing/scripts/surflare_reinstall_router.sh" drive "$option")
+	if [ "$rc" -eq 1 ] && grep -q '^MISSING IN TREE: missing-payload$' "$TMP/out" &&
+		[ ! -s "$TMP/calls" ]; then
+		ok "$option refuses missing input before remote actions"
+	else
+		bad "$option accepted missing input or ran remote actions"
+	fi
+done
+
 echo "RESULT: $pass passed, $fail failed"
-[ "$fail" -eq 0 ]
+[ "$fail" -eq 0 ] && [ "$pass" -eq 29 ]

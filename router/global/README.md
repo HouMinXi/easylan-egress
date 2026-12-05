@@ -88,9 +88,11 @@ LAN device (TCP/QUIC/DNS)
   v
 +----------------------------------------------------------+
 | dns_enforce prerouting (mangle-20)                       |
-|   vpn_bypass set? --------> accept (corporate VPN devs)  |
-|   DNS (UDP/TCP 53)? ------> reject (silent, no log)      |
-|   non-DNS? ---------------> fall through                  |
+|   vendor: IPv4 only; retired: IPv4 and IPv6              |
+|   not br-lan TCP/UDP 53? -> fall through                 |
+|   source bypass set? ----> accept                        |
+|   local destination? ----> accept                        |
+|   remaining DNS? --------> reject: port-unreachable      |
 +----------------------------------------------------------+
   |
   v
@@ -172,7 +174,7 @@ Router process (opkg, curl, SSH)
 | Table | Family | Chain | Priority | Role |
 |-------|--------|-------|----------|------|
 | `surflare_moat` | inet | prerouting | raw | WAN TCP FIN/RST monitor (window 78, log only) |
-| `dns_enforce` | ip | prerouting | mangle-20 | Force LAN DNS through router (silent reject) |
+| `dns_enforce` | ip in vendor mode; inet in retired mode | prerouting | mangle-20 | Enforce LAN TCP/UDP port 53: IPv4 only in vendor mode, both families in retired mode. Allow local destinations and source bypasses; reject the rest with port-unreachable. See [session modes](../../docs/zoro-and-sessionless.md#guarded-dns-transition) |
 | `sw_lan_tproxy` | inet | prerouting | mangle-10 | v4 LAN TCP tproxy + v6 TCP fast-reject + QUIC reject + cn_direct bypass |
 | `surflare` | inet | output, prerouting | mangle | Router traffic routing + cn_ipv4 accept |
 | `killswitch` | inet | forward | filter-10 | LAN leak protection + IP audit log |
