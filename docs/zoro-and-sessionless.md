@@ -90,7 +90,7 @@ DNS fallback cleanup tracks lock failures in `/run/surflare_dns_cleanup_defer` b
 
 ## Sessionless Mode (`SESSION_MODE=retired` and `unknown`)
 
-Setting `SESSION_MODE=retired` in `/etc/surflare/mode.conf` (default `surflare`) retires the Surflare session dependency (`surflare`, `surflare-proxy`, and `:10800`) so the watchdog manages household firewalling, DNS maintenance, and optional Zoro routing alone.
+`SESSION_MODE=retired` selects operation without the Surflare session (`surflare`, `surflare-proxy`, and `:10800`). Router installation and DNS policy require one explicit `MODE=rule` or `global` and one `SESSION_MODE=surflare` or `retired` in `/etc/surflare/mode.conf`. Editing that file alone does not migrate a running router: ordinary DNS repair refuses the other family's table.
 
 Under `SESSION_MODE=retired`, startup and the main loop skip `surflare` binary verification, proxy adoption, ISP IP lookups, VPN connects, storm cooldowns, and proxy auto-upgrades. `_restore_tproxy` and `hotplug-nftables-20-surflare-lan-tproxy` swap `:10800` for a fail-closed IPv4 TCP `reject with tcp reset` anchor (`surflare-retired`) while preserving direct CN returns, bypass sets, Datagram Transport Layer Security (DTLS) exemptions, and Quick UDP Internet Connections (QUIC) and IPv6 resets.
 
@@ -98,7 +98,26 @@ Under `SESSION_MODE=retired`, startup and the main loop skip `surflare` binary v
 
 `surflare-bootlock` (`START=18`) skips arming only when `inet killswitch` holds active `reject` rules in both `forward` and `output` chains, and keeps `surflare_boot_lock` past `BOOTLOCK_TIMEOUT` when `SESSION_MODE` is `retired` or `unknown` until an active killswitch replaces it. In `SESSION_MODE=retired`, `stop_service()`, `cleanup()`, `deadman()`, and `--teardown` keep household firewall tables active.
 
-If `/etc/surflare/mode.conf` has unrecognized syntax, cannot be read, is non-regular, or is a broken symlink, `_read_session_mode()` resolves `unknown`. Startup fails closed, while `--teardown`, `cleanup()`, `stop_service()`, `deadman()`, and hotplug scripts block destructive table removal and `:10800` loading (`--teardown-all` serves as explicit override). One-shot `--retire-session` acquires the instance lock, shuts down `surflare-proxy`, sets `SESSION_MODE=retired` in memory only, rebuilds the retired substrate, and keeps household `nftables` protection active without editing `/etc/surflare/mode.conf` (update `/etc/surflare/mode.conf` with `SESSION_MODE=retired` separately so restarts, firewall4 (`fw4`) hotplug, bootlock, and teardown persist sessionless mode).
+If `/etc/surflare/mode.conf` has unrecognized syntax, cannot be read, is non-regular, or is a broken symlink, `_read_session_mode()` resolves `unknown`. Startup fails closed, while `--teardown`, `cleanup()`, `stop_service()`, `deadman()`, and hotplug scripts block destructive table removal and `:10800` loading (`--teardown-all` serves as explicit override). One-shot `--retire-session` requires an already installed `retired` selection and a verified DNS table before stopping the vendor processes or rebuilding policy. It acquires the instance lock and refuses while another watchdog instance is active. It neither changes the installed selection nor provides a shortcut around DNS migration.
+
+For an ordinary full teardown in vendor mode, a missing DNS table needs no mode selection. An existing DNS table is removed only after its ownership is verified under the policy lock. A refused DNS step leaves that table intact but does not prevent removal of independent tables and routing rules; the command still returns nonzero. Retired and explicitly unknown session modes retain the early stop refusal described above. When bypass refresh acquires the policy lock but DNS validation refuses, it leaves the DNS table alone and still reconciles unrelated LAN and forwarding exception sets. A busy or unavailable policy lock defers the entire refresh attempt.
+
+### Guarded DNS transition
+
+The installed watchdog exposes `--dns-transition ACTION CLEARANCE`, where `ACTION` is `apply` (Surflare to retired), `rollback` (retired to Surflare), or `reconcile` (read back an outstanding attempt). This entry changes only DNS enforcement and the installed selection; it does not stop exits, remove temporary protection, or establish whole-router readiness.
+
+Before invoking it as root on the router, the deployment owner must provide:
+
+- A complete source mode pair and the same routing mode with the opposite destination session.
+- Durable, settled `zoro-exit` off state and a temporary guard covering both forwarding and router output. Its only exceptions are loopback and LAN recovery traffic.
+- A root-owned, mode-0700 `/etc/surflare/dns-transition` directory and a mode-0600 regular clearance file inside it. Symlinks and hard-linked files are refused. The clearance and the journal must have different names.
+- Version-1 clearance bound to this target, boot and attempt: `attempt`, `boot_id`, `target`, `source`, `destination`, `source_mode_sha256`, `writer_sha256`, `helper_sha256`, `inputs`, `cleanup`, and `guard`. The `inputs` map names the selected `/etc/surflare-lan-tproxy.nft` and `/etc/surflare/bypass-macs.conf` with their SHA-256 digests. Dynamic DHCP leases are not frozen; existing IPv4 exceptions come from the kernel and IPv6 exceptions from permitted neighbours.
+
+The `cleanup` object identifies its owner and attests `checked=true`, `launches_disabled=true`, `outstanding=0` and `inventory=[]`. The owner must first stop or disable every conflicting source of writes; the policy lock does not stop external jobs. `guard` identifies the guard table by `family` and `name`, and the entry checks its actual rules. No cleanup-clearance producer or complete migration procedure is shipped here. If these prerequisites cannot be established, stop before invoking the entry; do not copy a laboratory clearance into production.
+
+For versioned bundle installations, the watchdog launches the helper from its pinned release. The helper requires the writer, helper and selected template to resolve to that same release, including a rollback snapshot. A concurrent release switch leaves the operation unverified rather than mixing generations. Direct file installations have no release to pin; the helper checks the installed files against the clearance digests instead. A failed direct-copy reinstall needs the [direct-file recovery procedure](../router/UPGRADE.md#recovering-an-incomplete-direct-file-reinstall), not bundle rollback. Clearance files retain their strict no-symlink checks in both layouts.
+
+Exit `0` with `dns_transition=verified`, `protection=retained`, and `scope=dns-only` confirms this phase only. Exit `69` means the kernel write may have committed; preserve the clearance and journal, restore any changed prerequisite, and use `reconcile` with that same clearance instead of repeating the write. A prerequisite refusal returns nonzero without claiming completion; the shell wrapper can also refuse before the helper starts. A reverse cutover requires fresh direction-bound clearance. Guard removal and final forwarding/resolver checks belong to the separate whole-router migration.
 
 ## Related Documentation
 

@@ -239,7 +239,7 @@ deadman() {
         if _full_teardown; then
             logger -t surflare-deadman "Orphan killswitch removed (watchdog not running)"
         else
-            logger -t surflare-deadman "ERROR: could not remove the orphan killswitch; LAN stays blocked"
+            logger -t surflare-deadman "ERROR: could not finish orphan cleanup; nftables state may remain"
         fi
     fi
 }

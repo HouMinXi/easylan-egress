@@ -1,97 +1,103 @@
 #!/bin/bash
-# IPv6 bypass MAC lookup must parse `ip -6 neigh` regardless of
-# whether `dev br-lan` is on the command (4 fields: ADDR lladdr MAC
-# STATE) or omitted (6 fields: ADDR dev br-lan lladdr MAC STATE).
-# Production used $5, which is STATE on the 4-field form — empty set.
-#
-# shellcheck disable=SC2015
-# shellcheck disable=SC2016
-set -u
-cd "$(dirname "$0")/.." || exit 1
-WATCHDOG=surflare_watchdog.sh
-PASS=0; FAIL=0
-ok()  { PASS=$((PASS+1)); echo "  PASS: $1"; }
-bad() { FAIL=$((FAIL+1)); echo "  FAIL: $1"; }
+# Drive the real refill with both iproute2 neighbor row layouts. Check the
+# kernel sets rather than the spelling of the parser.
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+for tool in bwrap unshare nft ip jq; do
+	if ! command -v "$tool" >/dev/null; then
+		printf 'SKIP: IPv6 neighbor lab requires %s\n' "$tool"
+		exit 2
+	fi
+done
+if ! unshare -Urn true 2>/dev/null; then
+	echo 'SKIP: private user and network namespaces are unavailable'
+	exit 2
+fi
 
-MAC='04:7c:16:49:be:32'
-GUA='240e:b8f:a19:e500::11'
-ULA='fd40:98e2:e85e::11'
-LL='fe80::b786:987e:a780:582d'
+run_mode() {
+	bwrap --die-with-parent --unshare-user --uid 0 --gid 0 \
+		--unshare-net --unshare-pid --unshare-ipc --cap-add CAP_NET_ADMIN \
+		--ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+		--symlink usr/lib64 /lib64 --symlink usr/sbin /sbin \
+		--proc /proc --dev /dev --tmpfs /etc --tmpfs /var --tmpfs /run \
+		--tmpfs /tmp --tmpfs /usr/local --ro-bind "$ROOT" /repo \
+		--chdir /tmp --clearenv --setenv PATH /usr/bin:/bin:/usr/sbin \
+		--setenv HOST_NET "$(readlink /proc/self/ns/net)" \
+		--setenv TEST_MODE "$1" -- /bin/bash -s <<'LAB'
+set -euo pipefail
+[[ -n $HOST_NET && $(readlink /proc/self/ns/net) != "$HOST_NET" ]]
+[[ $(ip -j link show | jq -er '.[].ifname') == lo ]]
+initial=$(nft -j list tables | jq -ce '[.nftables[] | .table // empty]')
+[[ $initial == '[]' ]]
 
-# Production awk *program* (single-quoted body after awk -v m=).
-# The body may span lines; take the first single-quoted string after
-# the neigh-show pipe.
-extract_prog() {
-	python3 - "$1" <<'PY'
-import sys, re
-text = open(sys.argv[1]).read()
-m = re.search(
-    r"ip -6 neigh show.*?awk -v m=\"\$mac\" '((?:\\'|[^'])*)'",
-    text,
-    re.S,
+lab=$(mktemp -d)
+rt=/tmp
+mkdir -p /etc/surflare /var/lock
+printf 'DISTRIB_ID=OpenWrt\n' >/etc/openwrt_release
+printf 'MODE=%s\nSESSION_MODE=retired\n' "$TEST_MODE" >/etc/surflare/mode.conf
+printf '02:00:00:00:ab:31\n' >/etc/surflare/bypass-macs.conf
+printf '0 02:00:00:00:ab:31 192.0.2.31 fixture *\n' >"$rt/dhcp.leases"
+touch -d '10 seconds ago' "$rt/dhcp.leases"
+nft -f "/repo/router/$TEST_MODE/surflare-lan-tproxy.nft"
+nft -f - <<'NFT'
+add table inet killswitch
+add set inet killswitch bypass_src { type ipv4_addr; }
+add set inet killswitch bypass_src6 { type ipv6_addr; }
+NFT
+bash -c '. /repo/surflare_watchdog.sh --source-only && _ensure_dns_enforce'
+
+refresh() (
+	set +eu +o pipefail
+	# shellcheck disable=SC1091
+	. /repo/surflare_watchdog.sh --source-only || exit 1
+	ip() {
+		if [[ $* == '-6 neigh show dev br-lan' ]]; then
+			cat "$lab/neighbors"
+		else
+			command ip "$@"
+		fi
+	}
+	_update_bypass_devices
 )
-if not m:
-    sys.exit(1)
-print(m.group(1))
-PY
+
+sets=('sw_lan_tproxy bypass_devices6' 'killswitch bypass_src6'
+	'dns_enforce vpn_bypass6')
+pass=0 fail=0
+for dev_field in '' ' dev br-lan'; do
+	label='without dev'
+	[[ -z $dev_field ]] || label='with dev'
+	printf '%s%s lladdr %s %s\n' \
+		2001:db8:77::31 "$dev_field" 02:00:00:00:ab:31 REACHABLE \
+		fd77::31 "$dev_field" 02:00:00:00:ab:31 STALE \
+		fe80::31 "$dev_field" 02:00:00:00:ab:31 STALE \
+		2001:db8:77::32 "$dev_field" 02:00:00:00:ab:32 REACHABLE \
+		fd77::32 "$dev_field" 02:00:00:00:ab:31 FAILED >"$lab/neighbors"
+	# Each layout must populate the sets itself.
+	for dest in "${sets[@]}"; do
+		read -r table set <<<"$dest"
+		nft flush set inet "$table" "$set"
+	done
+	refresh
+	for dest in "${sets[@]}"; do
+		read -r table set <<<"$dest"
+		got=$(nft -j list set inet "$table" "$set" |
+			jq -er '.nftables[] | .set? | select(.) | (.elem // []) | sort | join(",")')
+		if [[ $got == '2001:db8:77::31,fd77::31' ]]; then
+			printf 'PASS: %s %s: %s\n' "$TEST_MODE" "$label" "$dest"
+			pass=$((pass + 1))
+		else
+			printf 'FAIL: %s %s: %s (got [%s])\n' "$TEST_MODE" "$label" "$dest" "$got"
+			fail=$((fail + 1))
+		fi
+	done
+done
+printf 'RESULT: %s: %s passed, %s failed\n' "$TEST_MODE" "$pass" "$fail"
+[[ $fail == 0 && $pass == 6 ]]
+LAB
 }
 
-PROG=$(extract_prog "$WATCHDOG")
-[ -n "$PROG" ] || { echo "FATAL: awk program extract empty"; exit 1; }
-echo "PROG=[$PROG]"
-
-run_awk() {
-	local neigh="$1" prog="$2"
-	printf '%s\n' "$neigh" | awk -v m="$MAC" "$prog"
-}
-
-# 4-field form: `ip -6 neigh show dev br-lan` (N100 live)
-NEIGH4="${ULA} lladdr ${MAC} STALE
-${GUA} lladdr ${MAC} STALE
-${LL} lladdr ${MAC} STALE
-2001:db8::1 lladdr aa:bb:cc:dd:ee:ff REACHABLE"
-
-# 6-field form: `ip -6 neigh show` without dev filter
-NEIGH6="${ULA} dev br-lan lladdr ${MAC} STALE
-${GUA} dev br-lan lladdr ${MAC} STALE
-${LL} dev br-lan lladdr ${MAC} STALE
-2001:db8::1 dev br-lan lladdr aa:bb:cc:dd:ee:ff REACHABLE"
-
-out4=$(run_awk "$NEIGH4" "$PROG")
-echo "$out4" | grep -qx "$GUA" && echo "$out4" | grep -qx "$ULA" \
-	&& ! echo "$out4" | grep -q "$LL" \
-	&& ok "T1 4-field neigh (dev on cmdline) finds GUA+ULA, skips fe80" \
-	|| bad "T1 4-field: [$out4]"
-
-out6=$(run_awk "$NEIGH6" "$PROG")
-echo "$out6" | grep -qx "$GUA" && echo "$out6" | grep -qx "$ULA" \
-	&& ! echo "$out6" | grep -q "$LL" \
-	&& ok "T2 6-field neigh (no dev filter) finds GUA+ULA, skips fe80" \
-	|| bad "T2 6-field: [$out6]"
-
-# Production source must not pin column $5 (that's STATE when `dev` is
-# already on the ip command). Match lladdr then the next field.
-if printf '%s\n' "$PROG" | grep -qE '\$5'; then
-	bad "T3 awk still keys on \$5 (STATE on 4-field neigh)"
-else
-	ok "T3 awk does not key on \$5"
-fi
-
-if printf '%s\n' "$PROG" | grep -qi lladdr; then
-	ok "T4 awk matches lladdr token, not a column number"
-else
-	bad "T4 awk does not mention lladdr"
-fi
-
-# Inject: restore $5 matcher, T1 must go red (load-bearing).
-INJECT='tolower($5)==tolower(m) && $1!~/^fe80/ {print $1}'
-out_i=$(run_awk "$NEIGH4" "$INJECT")
-if echo "$out_i" | grep -q "$GUA"; then
-	bad "T5 inject \$5 still found GUA — inject did not reproduce the bug"
-else
-	ok "T5 inject \$5 on 4-field neigh finds nothing (bug reproduced)"
-fi
-
-echo
-echo "PASS=$PASS FAIL=$FAIL"
-[ "$FAIL" -eq 0 ]
+rc=0
+for mode in rule global; do
+	run_mode "$mode" || rc=1
+done
+exit "$rc"

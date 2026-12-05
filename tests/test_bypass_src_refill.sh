@@ -22,13 +22,14 @@ exec bwrap --die-with-parent --unshare-user --uid 0 --gid 0 \
 	--tmpfs /usr/local --ro-bind "$ROOT/surflare_watchdog.sh" /watchdog.sh \
 	--ro-bind "$ROOT/router/$MODE/surflare-lan-tproxy.nft" /template.nft \
 	--chdir /tmp --clearenv --setenv PATH /usr/local/bin:/usr/bin:/bin \
-	--setenv HOST_NET "$(readlink /proc/self/ns/net)" -- /bin/bash -s <<'LAB'
+	--setenv HOST_NET "$(readlink /proc/self/ns/net)" --setenv TEST_MODE "$MODE" -- /bin/bash -s <<'LAB'
 set -eo pipefail
 [[ $(readlink /proc/self/ns/net) != "$HOST_NET" ]]
 [[ $(ip -j link show | jq -r '.[].ifname') == lo ]]
 [[ $(ip -j route show default) == '[]' ]]
 mkdir -p /usr/local/bin /etc/surflare /var/lock
 printf 'DISTRIB_ID=OpenWrt\n' >/etc/openwrt_release
+printf 'MODE=%s\nSESSION_MODE=surflare\n' "$TEST_MODE" >/etc/surflare/mode.conf
 : >/dev/kmsg
 # --tmpfs /tmp is private to this bwrap session; keep variable-prefixed paths
 # for test_suite_isolation.sh while matching production's /tmp/dhcp.leases.
@@ -306,6 +307,23 @@ check 'dual-stack _update_bypass_devices updates bypass_devices6 without link-lo
 check 'dual-stack _update_bypass_devices updates killswitch bypass_src6' \
 	[ "$(members inet killswitch bypass_src6)" = "2001:db8:77::31,2001:db8:77::32" ]
 
+# Check both iproute2 layouts through the refill, not an extracted awk body.
+for dev_field in '' ' dev br-lan'; do
+	printf '%s%s lladdr %s %s \n' \
+		'2001:db8:77::41' "$dev_field" '02:00:00:00:ab:31' 'REACHABLE' \
+		'fd77::42' "$dev_field" '02:00:00:00:ab:32' 'STALE' \
+		'fe80::41' "$dev_field" '02:00:00:00:ab:31' 'REACHABLE' \
+		'2001:db8:77::43' "$dev_field" '02:00:00:00:ab:99' 'REACHABLE' \
+		'fd77::44' "$dev_field" '02:00:00:00:ab:31' 'FAILED' >"$LABTMP/v6_neigh"
+	/usr/bin/nft flush set inet sw_lan_tproxy bypass_devices6
+	/usr/bin/nft flush set inet killswitch bypass_src6
+	_update_bypass_devices
+	check "neighbor row${dev_field:- without dev}: only eligible addresses reach LAN" \
+		[ "$(members inet sw_lan_tproxy bypass_devices6)" = '2001:db8:77::41,fd77::42' ]
+	check "neighbor row${dev_field:- without dev}: only eligible addresses reach forwarding" \
+		[ "$(members inet killswitch bypass_src6)" = '2001:db8:77::41,fd77::42' ]
+done
+
 : >"$LABTMP/v6_neigh"
 _update_bypass_devices
 check 'expired IPv6 neighbor with valid IPv4 flushes bypass_devices6' \
@@ -378,6 +396,65 @@ check 'emptying bypass MAC file flushes killswitch bypass_src6' \
 : >"$LABTMP/writes"
 _reconcile_bypass_ipv6
 check 'empty bypass MAC file settles without repeated writes' empty_writes
+
+# DNS selection does not own the LAN and forwarding exception sets.
+/usr/bin/nft delete table ip dns_enforce
+printf '02:00:00:00:ab:31\n' >"$BYPASS_LAN_MACS_FILE"
+lease 0 31 91 | write_leases
+printf '2001:db8:77::91 lladdr 02:00:00:00:ab:31 REACHABLE\n' >"$LABTMP/v6_neigh"
+printf 'MODE=%s\n' "$TEST_MODE" >"$MODE_CONF"
+: >"$LABTMP/writes"
+rc4=0 rc6=0
+_reconcile_bypass_ipv4 || rc4=$?
+_reconcile_bypass_ipv6 resolved || rc6=$?
+check 'no DNS table and no session mode: IPv4 refill completes' [ "$rc4" -eq 0 ]
+check 'no DNS table and no session mode: IPv6 refill completes' [ "$rc6" -eq 0 ]
+check 'no DNS table and no session mode: LAN exceptions refresh' \
+	[ "$(members inet sw_lan_tproxy bypass_devices)" = '192.0.2.91' ]
+check 'no DNS table and no session mode: forwarding exceptions refresh' \
+	[ "$(members inet killswitch bypass_src6)" = '2001:db8:77::91' ]
+check 'refill does not create a DNS table' \
+	[ "$(/usr/bin/nft -j list tables | jq -c '[.nftables[].table | select(.name == "dns_enforce")]')" = '[]' ]
+
+/usr/bin/nft 'add table ip dns_enforce; add chain ip dns_enforce site_owned'
+for selection in missing explicit; do
+	if [ "$selection" = explicit ]; then
+		printf 'MODE=%s\nSESSION_MODE=surflare\n' "$TEST_MODE" >"$MODE_CONF"
+	fi
+	before=$(/usr/bin/nft -j -p list table ip dns_enforce)
+	lease 0 31 92 | write_leases
+	printf '2001:db8:77::92 lladdr 02:00:00:00:ab:31 REACHABLE\n' >"$LABTMP/v6_neigh"
+	rc4=0 rc6=0
+	_reconcile_bypass_ipv4 || rc4=$?
+	_reconcile_bypass_ipv6 resolved || rc6=$?
+	check "$selection selection: unowned DNS refill reports failure" \
+		[ "$rc4:$rc6" = '1:1' ]
+	check "$selection selection: unowned DNS is unchanged" \
+		[ "$(/usr/bin/nft -j -p list table ip dns_enforce)" = "$before" ]
+	check "$selection selection: unrelated IPv4 exceptions still refresh" \
+		[ "$(members inet sw_lan_tproxy bypass_devices)" = '192.0.2.92' ]
+	check "$selection selection: unrelated IPv6 exceptions still refresh" \
+		[ "$(members inet killswitch bypass_src6)" = '2001:db8:77::92' ]
+	printf '# revoke all devices\n' >"$BYPASS_LAN_MACS_FILE"
+	_reconcile_bypass_ipv4 || :
+	_reconcile_bypass_ipv6 resolved || :
+	check "$selection selection: IPv4 revocation is not blocked by DNS" \
+		[ -z "$(members inet sw_lan_tproxy bypass_devices)" ]
+	check "$selection selection: IPv6 revocation is not blocked by DNS" \
+		[ -z "$(members inet killswitch bypass_src6)" ]
+	printf '02:00:00:00:ab:31\n' >"$BYPASS_LAN_MACS_FILE"
+done
+/usr/bin/nft delete table ip dns_enforce
+lease 0 31 91 | write_leases
+printf '2001:db8:77::91 lladdr 02:00:00:00:ab:31 REACHABLE\n' >"$LABTMP/v6_neigh"
+
+printf 'MODE=%s\nSESSION_MODE=surflare\n' "$TEST_MODE" >"$MODE_CONF"
+_reconcile_bypass_ipv4
+_reconcile_bypass_ipv6
+check 'no DNS table and explicit session mode: IPv4 refill updates LAN' \
+	[ "$(members inet sw_lan_tproxy bypass_devices)" = '192.0.2.91' ]
+check 'no DNS table and explicit session mode: IPv6 refill updates LAN' \
+	[ "$(members inet sw_lan_tproxy bypass_devices6)" = '2001:db8:77::91' ]
 unset -f ip
 
 printf 'RESULT: %s checks, %s failures\n' "$n" "$failed"

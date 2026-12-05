@@ -371,11 +371,32 @@
     "reason": "Hot-adds control-plane set/forward accepts; no chain replacement."
   },
   {
-    "id": "5e3aa08c41546d1b88f6278608d746246b21cb23f821a03ae91b5d7cb285535d:1",
-    "owner": "_ensure_dns_enforce",
-    "command": "nft -f -",
+    "id": "4ab808aaf892bf43363837491f529a947d4e7d5a67225ba478d439ad6c8a8733:1",
+    "owner": "_dns_enforce_handle",
+    "command": "timeout -k 1 5 nft -j -t -p list table ip dns_enforce",
     "wrapped": false,
-    "reason": "Creates the separate dns_enforce table; ensure does not write that table."
+    "reason": "Read-only ip table schema and handle lookup. The inventory conservatively includes the -t and -p listing options."
+  },
+  {
+    "id": "b994ce2f8627f1e60817f8de243692653c0d07754b56f6ba515148a40ca3bb29:1",
+    "owner": "_dns_enforce_handle",
+    "command": "timeout -k 1 5 nft -j -t -p list table inet dns_enforce",
+    "wrapped": false,
+    "reason": "Read-only inet table schema and handle lookup. The inventory conservatively includes the -t and -p listing options."
+  },
+  {
+    "id": "d5ff9a136d5192cdc36fa59ef8fdc94af5ec22b9fdc9945e6d4b495a6ebf3e44:1",
+    "owner": "_remove_dns_enforce_locked",
+    "command": "timeout -k 1 5 nft delete table ${family} handle ${handle}",
+    "wrapped": false,
+    "reason": "Deletes the verified DNS table by family and handle. The teardown caller holds the shared policy lock from inventory through removal and readback."
+  },
+  {
+    "id": "7df9f17d61852c7c429161d32a172191b93280a8d1a459ad74cb3306039e8d5b:1",
+    "owner": "_ensure_dns_enforce_locked",
+    "command": "timeout -k 1 5 nft -j -f -",
+    "wrapped": false,
+    "reason": "Creates the selected DNS table, sets and rules in one batch. Its caller holds the shared lock through ownership checks and readback."
   },
   {
     "id": "8286542033e5dc654ecb112961a7eb3e202c2b8824532df3950a50f72384f135:1",
@@ -581,39 +602,25 @@
     "reason": "Clears server endpoint sets to close forwarding; emergency fail-closed set update, not a chain replacement."
   },
   {
-    "id": "041be20a7d3a4c56229090a6982bb4aedf48d0bb27940e793deb24741072b954:1",
-    "owner": "_bypass_ipv4_members",
-    "command": "nft -j list set ${@}",
+    "id": "8ea95339820349edde45cbd5d4bf707128df81074ebbbe87129cf3da7c7c9afc:1",
+    "owner": "_bypass_members",
+    "command": "timeout -k 1 5 nft -j list set ${@}",
     "wrapped": false,
-    "reason": "Read-only set lookup; dynamic set arguments are enrolled conservatively."
+    "reason": "Read-only member lookup for the family, table and set selected by the locked refill. The arguments are expanded, so this listing is enrolled."
   },
   {
-    "id": "0715f55e04687ea84ddda7058da12e4708281851ae8bec9006688235c030203c:1",
-    "owner": "_reconcile_bypass_ipv4",
-    "command": "nft_apply_locked IPv4 device bypass nft -f -",
-    "wrapped": true,
-    "reason": "Replaces configured IPv4 bypass membership and its mirrors in one batch under the shared nft lock."
+    "id": "c30d0bb75f0dd357bc3f6539184fa1b6099de93539eaf8b0c6558eeac2da3e53:1",
+    "owner": "_reconcile_bypass_ipv4_locked",
+    "command": "timeout -k 1 5 nft -f -",
+    "wrapped": false,
+    "reason": "Applies changed IPv4 bypass sets in one batch. The refill holds the shared lock from its first table read through this write."
   },
   {
-    "id": "835be292dc6f960b69238e592df353c241f160400112e18c9d06332a5043858c:1",
-    "owner": "_update_bypass_devices",
-    "command": "nft flush set inet sw_lan_tproxy bypass_devices6",
+    "id": "0dece2b448c9b33f1cd42eba69178f93edd2ea183df8c9a764dca5da6470d0c6:1",
+    "owner": "_reconcile_bypass_ipv6_locked",
+    "command": "timeout -k 1 5 nft -f -",
     "wrapped": false,
-    "reason": "Refills bypass sets for device address changes. Set-level serialization is outside this change."
-  },
-  {
-    "id": "6ab2bdc342351cf33385436e55797b7f41445d8b2e1f8165bfee14166c8dda82:1",
-    "owner": "_update_bypass_devices",
-    "command": "nft add element inet sw_lan_tproxy bypass_devices6 { ${all_v6} }",
-    "wrapped": false,
-    "reason": "Refills bypass sets for device address changes. Set-level serialization is outside this change."
-  },
-  {
-    "id": "9d5166f12e960a9a0a5fcf5ad222d69b8aae0f5eb2704c4b2aa7d51058c0e210:1",
-    "owner": "_update_bypass_devices",
-    "command": "nft -f -",
-    "wrapped": false,
-    "reason": "Refills bypass sets for device address changes. Set-level serialization is outside this change."
+    "reason": "Applies changed IPv6 bypass sets in one batch. The refill holds the shared lock from its first table read through this write."
   },
   {
     "id": "c2d113a8edf713a11118bc480315c9075f64a8cf10cbb68d1b7c4599b52fd3ec:1",
@@ -732,42 +739,35 @@
     "owner": "_full_teardown",
     "command": "nft delete table inet killswitch",
     "wrapped": false,
-    "reason": "Normal stop and explicit teardown remove these tables without the shared lock so shutdown cannot wait behind a wedged writer. Normal recovery does not use this entry; this is not global serialization."
+    "reason": "Normal stop and explicit teardown remove this independent table without the shared DNS lock. A refused DNS step is reported separately and must not strand this cleanup."
   },
   {
     "id": "9c9567272c48938b2b088f2ca93c3a6e4b07365e901ada2b86047620dda876ad:1",
     "owner": "_full_teardown",
     "command": "nft delete table inet cn_dns_direct",
     "wrapped": false,
-    "reason": "Normal stop and explicit teardown remove these tables without the shared lock so shutdown cannot wait behind a wedged writer. Normal recovery does not use this entry; this is not global serialization."
+    "reason": "Normal stop and explicit teardown remove this independent table without the shared DNS lock. A refused DNS step is reported separately and must not strand this cleanup."
   },
   {
     "id": "8cfd07e642e9a880f75401daf13477f83b053ef4656227c64ae379976c2ba2eb:1",
     "owner": "_full_teardown",
     "command": "nft delete table inet sw_lan_tproxy",
     "wrapped": false,
-    "reason": "Normal stop and explicit teardown remove these tables without the shared lock so shutdown cannot wait behind a wedged writer. Normal recovery does not use this entry; this is not global serialization."
-  },
-  {
-    "id": "7d077a4dc1081f37c0135c9f271f92302d695aa0701a807e77321fb5eff95014:1",
-    "owner": "_full_teardown",
-    "command": "nft delete table ip dns_enforce",
-    "wrapped": false,
-    "reason": "Normal stop and explicit teardown remove these tables without the shared lock so shutdown cannot wait behind a wedged writer. Normal recovery does not use this entry; this is not global serialization."
+    "reason": "Normal stop and explicit teardown remove this independent table without the shared DNS lock. A refused DNS step is reported separately and must not strand this cleanup."
   },
   {
     "id": "be9c7fad8f378f574d44e9c8a00e800998f253fa26cb79c6848685501bf91506:1",
     "owner": "_full_teardown",
     "command": "nft delete table inet surflare",
     "wrapped": false,
-    "reason": "Normal stop and explicit teardown remove these tables without the shared lock so shutdown cannot wait behind a wedged writer. Normal recovery does not use this entry; this is not global serialization."
+    "reason": "Normal stop and explicit teardown remove this independent table without the shared DNS lock. A refused DNS step is reported separately and must not strand this cleanup."
   },
   {
     "id": "93c303e922f2c9ffb12b6dd3099378b1ea94101f0959ded71652fec5565ad181:1",
     "owner": "_full_teardown",
     "command": "nft delete table inet surflare_moat",
     "wrapped": false,
-    "reason": "Normal stop and explicit teardown remove these tables without the shared lock so shutdown cannot wait behind a wedged writer. Normal recovery does not use this entry; this is not global serialization."
+    "reason": "Normal stop and explicit teardown remove this independent table without the shared DNS lock. A refused DNS step is reported separately and must not strand this cleanup."
   },
   {
     "id": "e4d2a58ecd396ecac864b72fd6b4a16943d5a2c94d34dcaab0a34bc13c96bc7e:1",
@@ -777,17 +777,10 @@
     "reason": "Trace cleanup or IPv6 bypass-set refill; no replacement of ensure-owned chains at these exact sites."
   },
   {
-    "id": "0011ea82b3cc807fdb605ae3ce3f8647d5f909e6ce064f56cfcaf9203457bcdd:1",
-    "owner": "_reconcile_bypass_ipv6",
-    "command": "nft add element inet sw_lan_tproxy bypass_devices6 { $(command) }",
+    "id": "1bbf20feeaac32fd4fb5530d375583066423bdc9f96c5789dcab527809896095:1",
+    "owner": "_dns_transition_batch",
+    "command": "timeout -k 1 5 nft -j -f -",
     "wrapped": false,
-    "reason": "Refills IPv6 bypass-set elements in sw_lan_tproxy and killswitch; no replacement of ensure-owned chains. Set-level serialization is outside this change."
-  },
-  {
-    "id": "ef0edf2c43374f9a284a51008c3838bc22d6ca15201983600a3cd69905c496e4:1",
-    "owner": "_reconcile_bypass_ipv6",
-    "command": "nft add element inet killswitch bypass_src6 { $(command) }",
-    "wrapped": false,
-    "reason": "Refills IPv6 bypass-set elements in sw_lan_tproxy and killswitch; no replacement of ensure-owned chains. Set-level serialization is outside this change."
+    "reason": "One DNS-only JSON batch from the transition coordinator; the watchdog acquires the existing policy lock on fd 8 and the coordinator verifies that inherited lock before submission."
   }
 ]

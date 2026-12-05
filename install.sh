@@ -27,11 +27,79 @@ detect_init() {
 INIT="$(detect_init)"
 echo "Detected init system: $INIT"
 
+mode_error() {
+	printf 'ERROR: %s\n' "$*" >&2
+	exit 1
+}
+
+if [ "$INIT" = procd ]; then
+	_mode_conf=/etc/surflare/mode.conf
+	_create_mode=0
+	if [[ -L ${_mode_conf%/*} || -L $_mode_conf ]]; then
+		mode_error "Refusing a symlink at $_mode_conf or its parent directory."
+	fi
+	if [ -e "$_mode_conf" ]; then
+		if [[ ! -f $_mode_conf || ! -r $_mode_conf ]]; then
+			mode_error "Expected a readable regular file at $_mode_conf."
+		fi
+		# Use the same strict reader as DNS setup, without starting the daemon.
+		if ! _pair=$(
+			SURFLARE_MODE_CONF=/dev/null . "$REPO/surflare_watchdog.sh" --source-only || exit 1
+			_read_session_mode "$_mode_conf" policy
+		) || [ -z "$_pair" ]; then
+			mode_error "Expected one valid MODE and SESSION_MODE in $_mode_conf."
+		fi
+		IFS=' ' read -r _deploy_mode _deploy_session <<<"$_pair"
+		if [[ ${SURFLARE_MODE+x} && $SURFLARE_MODE != "$_deploy_mode" ]]; then
+			mode_error "SURFLARE_MODE conflicts with $_mode_conf; omit it to reinstall."
+		fi
+		if [[ ${SURFLARE_SESSION_MODE+x} && $SURFLARE_SESSION_MODE != "$_deploy_session" ]]; then
+			mode_error "SURFLARE_SESSION_MODE conflicts with $_mode_conf; omit it to reinstall."
+		fi
+	else
+		for _installed in /usr/local/sbin/surflare_watchdog.sh \
+			/etc/surflare-lan-tproxy.nft /etc/init.d/surflare-watchdog \
+			/etc/init.d/surflare-bootlock /etc/surflare/current; do
+			if [[ -e $_installed || -L $_installed ]]; then
+				mode_error "Missing $_mode_conf on an existing installation; restore its verified mode pair before reinstalling."
+			fi
+		done
+		_deploy_mode=${SURFLARE_MODE-}
+		_deploy_session=${SURFLARE_SESSION_MODE-}
+		case $_deploy_mode in
+		rule | global) ;;
+		*) mode_error 'Fresh router install requires SURFLARE_MODE=rule or global.' ;;
+		esac
+		case $_deploy_session in
+		surflare | retired) ;;
+		*) mode_error 'Fresh router install requires SURFLARE_SESSION_MODE=surflare or retired.' ;;
+		esac
+		_create_mode=1
+	fi
+	_router_template="$REPO/router/$_deploy_mode/surflare-lan-tproxy.nft"
+	[ -f "$_router_template" ] || mode_error "Router template not found: $_router_template"
+	if [ "$_create_mode" = 1 ]; then
+		mkdir -p "${_mode_conf%/*}"
+		# Publish both fields together, without replacing an existing file.
+		if ! (
+			_stage=$(mktemp "$_mode_conf.XXXXXX") || exit 1
+			trap 'rm -f -- "$_stage"' EXIT
+			printf 'MODE="%s"\nSESSION_MODE="%s"\n' "$_deploy_mode" "$_deploy_session" >"$_stage" &&
+				chmod 644 "$_stage" && ln -T -- "$_stage" "$_mode_conf"
+		); then
+			mode_error "Could not create $_mode_conf; no router payload was installed."
+		fi
+	fi
+	printf '  Router selection: MODE=%s SESSION_MODE=%s\n' "$_deploy_mode" "$_deploy_session"
+fi
+
 # ---------------------------------------------------------------------------
 # Install binaries
 # Common scripts go to both platforms; platform-specific only on their target.
 # ---------------------------------------------------------------------------
 install -m 755 "$REPO/surflare_watchdog.sh"       /usr/local/sbin/surflare_watchdog.sh
+install -d -m 755 /usr/local/lib/surflare
+install -m 644 "$REPO/router/lib/dns_transition.py" /usr/local/lib/surflare/dns_transition.py
 install -m 755 "$REPO/surflare_l4_probe.sh"       /usr/local/sbin/surflare_l4_probe.sh
 install -m 755 "$REPO/surflare_log_health.sh"     /usr/local/sbin/surflare_log_health.sh
 install -m 755 "$REPO/surflare-update.sh"         /usr/local/sbin/surflare-update.sh
@@ -40,15 +108,7 @@ install -m 755 "$REPO/setup_auth.sh"              /usr/local/sbin/setup_auth.sh
 
 if [ "$INIT" = "procd" ]; then
     # Router (N100/iStoreOS) -- LAN tproxy nft rule + required packages
-    # Deploy mode-specific tproxy nft.  SURFLARE_MODE env overrides;
-    # default is "rule" (Smart Routing) which is the N100 production mode.
-    _deploy_mode="${SURFLARE_MODE:-rule}"
-    if [ ! -f "$REPO/router/${_deploy_mode}/surflare-lan-tproxy.nft" ]; then
-        echo "ERROR: $REPO/router/${_deploy_mode}/surflare-lan-tproxy.nft not found" >&2
-        echo "  Valid modes: rule, global" >&2
-        exit 1
-    fi
-    install -m 644 "$REPO/router/${_deploy_mode}/surflare-lan-tproxy.nft" /etc/surflare-lan-tproxy.nft
+	install -m 644 "$_router_template" /etc/surflare-lan-tproxy.nft
     echo "  LAN tproxy rule installed (mode=${_deploy_mode}) -> /etc/surflare-lan-tproxy.nft"
     # Guard: remove stale tproxy file from nftables.d if present.
     # fw4 includes all files in /etc/nftables.d/ as fragments; a standalone
@@ -58,12 +118,6 @@ if [ "$INIT" = "procd" ]; then
         rm -f /etc/nftables.d/surflare-lan-tproxy.nft
         echo "  WARN: removed stale /etc/nftables.d/surflare-lan-tproxy.nft (breaks fw4)"
     fi
-    mkdir -p /etc/surflare
-    # Persist mode to /etc/surflare/mode.conf so scp re-deploys of
-    # surflare_watchdog.sh do not reset the mode setting.
-    echo "MODE=\"${_deploy_mode}\"" > /etc/surflare/mode.conf
-    chmod 644 /etc/surflare/mode.conf
-    echo "  mode.conf written (MODE=${_deploy_mode}) -> /etc/surflare/mode.conf"
     # Deploy mode-specific bypass-macs.conf (rule: empty, global: has devices).
     # Only create if absent -- do not overwrite user edits on re-install.
     if [ ! -f /etc/surflare/bypass-macs.conf ]; then
