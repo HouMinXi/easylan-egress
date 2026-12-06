@@ -4602,9 +4602,9 @@ _dns_enforce_schema() {
 		def setdef($name; $type): {set: {family: $family, table: "dns_enforce",
 			name: $name, type: $type}};
 		def rule($tail): {rule: {family: $family, table: "dns_enforce",
-			chain: "prerouting", expr: [match({meta: {key: "iifname"}}; "br-lan"),
+			chain: "prerouting", expr: ([match({meta: {key: "iifname"}}; "br-lan"),
 			match({meta: {key: "l4proto"}}; {set: [6,17]}),
-			match({payload: {protocol: "th", field: "dport"}}; 53)] + $tail}};
+			match({payload: {protocol: "th", field: "dport"}}; 53)] + $tail)}};
 		def bypass($proto; $name): rule([match({payload: {protocol: $proto,
 			field: "saddr"}}; "@" + $name), {accept: null}]);
 		[{table: ({family: $family, name: "dns_enforce"} +
