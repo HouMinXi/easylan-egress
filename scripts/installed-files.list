@@ -25,6 +25,8 @@ router/ripe_fetch.py:/usr/local/sbin/ripe_fetch.py:755
 router/@MODE@/surflare-lan-tproxy.nft:/etc/surflare-lan-tproxy.nft:644
 scripts/surflare_rps_assert.sh:/usr/local/sbin/surflare_rps_assert.sh:755
 router/services/surflare_rx_watch.sh:/usr/local/sbin/surflare_rx_watch.sh:755
+router/surflare_flap_forensics.sh:/usr/local/sbin/surflare_flap_forensics.sh:755
+router/services/procd/surflare-flap-forensics:/etc/init.d/surflare-flap-forensics:755
 router/hotplug/30-rps-wan-eth0:/etc/hotplug.d/net/30-rps-wan-eth0:755
 router/rule/hotplug-nftables-20-surflare-lan-tproxy:/etc/hotplug.d/nftables/20-surflare-lan-tproxy:755
 router/hotplug/99-nic-rings:/etc/hotplug.d/iface/99-nic-rings:755
