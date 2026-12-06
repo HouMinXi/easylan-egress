@@ -16,7 +16,7 @@ if [ "${1:-}" != "--inner" ]; then
 		echo "SKIP: bwrap with user+net namespaces and CAP_NET_ADMIN is required"
 		exit 2
 	fi
-	_host_net=$(readlink /proc/self/ns/net)
+	_host_net=$(readlink /proc/self/ns/net) || exit 1
 	exec bwrap --die-with-parent --unshare-user --uid 0 --gid 0 \
 		--unshare-net --unshare-pid --unshare-ipc --unshare-uts \
 		--cap-add CAP_NET_ADMIN --cap-add CAP_NET_RAW --cap-add CAP_SYS_ADMIN \
@@ -24,16 +24,23 @@ if [ "${1:-}" != "--inner" ]; then
 		--ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
 		--symlink usr/lib64 /lib64 --symlink usr/sbin /sbin \
 		--proc /proc --dev /dev --tmpfs /etc --tmpfs /tmp --tmpfs /run --tmpfs /var \
-		--ro-bind "$ROOT" /repo \
+		--tmpfs /usr/local --ro-bind "$ROOT" /repo \
 		--clearenv --setenv HOST_NET_NS "$_host_net" \
 		--setenv PATH /work/bin:/usr/sbin:/usr/bin:/sbin:/bin \
 		/bin/bash /repo/tests/test_sessionless_lifecycle.sh --inner
 fi
 
-if [ "$(readlink /proc/self/ns/net)" = "${HOST_NET_NS:-}" ]; then
-	echo "FAIL: refusing to mutate host network namespace"
+if [[ -z ${HOST_NET_NS:-} || $(readlink /proc/self/ns/net) == "$HOST_NET_NS" ||
+$ROOT != /repo ]]; then
+	echo 'FAIL: not in the private lifecycle network namespace'
 	exit 1
 fi
+for _mount in /etc /run /tmp /var /usr/local; do
+	if [[ $(stat -f -c %T "$_mount") != tmpfs ]]; then
+		printf 'FAIL: %s is not on the private tmpfs\n' "$_mount"
+		exit 1
+	fi
+done
 
 PASS=0
 FAIL=0
@@ -1107,6 +1114,8 @@ else
 fi
 
 cp /etc/surflare-lan-tproxy.nft "$SC/custom_tpl.nft"
+# This private fixture is edited even when the checkout template is read-only.
+chmod u+w "$SC/custom_tpl.nft" || exit 1
 printf '# custom-v1\n' >>"$SC/custom_tpl.nft"
 md5sum "$SC/custom_tpl.nft" >"$SC/custom.stamp"
 _ov_tpl_res=$(bash -c '
@@ -1128,149 +1137,304 @@ else
 	bad "_lan_tproxy_needs_restore SURFLARE_LAN_TPROXY_NFT drift check failed (res=$_ov_tpl_res)"
 fi
 
-# --- Case 3b: --teardown, stop_service, deadman preserve; --teardown-all tears down
-/bin/bash "$SC/wd_test.sh" --teardown
-if nft list table inet killswitch >/dev/null 2>&1 &&
-	nft list table inet sw_lan_tproxy >/dev/null 2>&1 &&
-	nft list table inet surflare >/dev/null 2>&1; then
-	ok "--teardown preserves household tables in retired mode"
-else
-	bad "--teardown destroyed tables in retired mode"
-fi
+# --- Case 3b: stop, orphan recovery and explicit teardown -----------------
+mode_conf() {
+	printf 'MODE="rule"\nSESSION_MODE="%s"\n' "$1" >/etc/surflare/mode.conf ||
+		fixture_error "cannot write session mode $1"
+}
+policy_files=(surflare_watchdog.killswitch_ready
+	surflare_watchdog.storm_cool_until)
+monitor_files=(surflare_503_state surflare_503_state.tmp)
+owned_files=("${policy_files[@]}" "${monitor_files[@]}")
+seed_files() {
+	local f
+	for f; do
+		printf '%s seed\n' "$f" >"/run/$f" || return 1
+	done
+}
+seed_marks_and_files() {
+	local family
+	for family in -4 -6; do
+		ip "$family" rule add pref 22441 fwmark 1 lookup 100 || return 1
+	done
+	seed_files "${owned_files[@]}"
+}
+state_file() {
+	stat -c '%n %f %u %g %i %y %z' "$1" && sha256sum "$1"
+}
+# The site-only reference specifies what may remain after cleanup. Include
+# handles and file contents; reads that fail must never look like empty state.
+policy_snapshot() (
+	set -o pipefail
+	local scope=$1 family f
+	local -a files=()
+	case $scope in
+	all) files=("${owned_files[@]}") ;;
+	daemon) files=("${policy_files[@]}") ;;
+	site | dns-only) ;;
+	*) return 1 ;;
+	esac
+	if [[ $scope == site ]]; then
+		nft -s -a -j list table inet site_keep | jq -cS . || return 1
+	else
+		nft -s -a -j list ruleset | jq -cS --arg scope "$scope" '
+			.nftables |= map(select($scope != "dns-only" or
+				((.table.name? // .chain.table? // .set.table? //
+				  .rule.table? // "") as $name |
+				 ["killswitch", "cn_dns_direct", "sw_lan_tproxy",
+				  "surflare", "surflare_moat"] | index($name) | not)))' || return 1
+	fi
+	for family in -4 -6; do
+		ip "$family" -N -j rule show | jq -ceS --arg scope "$scope" '
+			map(select(($scope != "site" and $scope != "dns-only") or
+			           .fwmark != "0x1" or (.table | tostring) != "100"))' || return 1
+	done
+	state_file /run/site-keep || return 1
+	for f in "${files[@]}"; do
+		if [[ -e /run/$f || -L /run/$f ]]; then
+			state_file "/run/$f" || return 1
+		fi
+	done
+)
+fixture_error() {
+	bad "lifecycle fixture: $*"
+	exit 1
+}
+mode_conf retired
+nft list table inet dns_enforce >/dev/null ||
+	fixture_error 'missing live retired DNS table'
+nft -f - <<'NFT' || fixture_error 'cannot seed the site table'
+add table inet site_keep
+add chain inet site_keep sentinel
+add rule inet site_keep sentinel counter accept
+NFT
+printf 'site state\n' >/run/site-keep || fixture_error 'cannot seed site file'
+for _af in -4 -6; do
+	ip "$_af" rule add pref 22444 fwmark 7 lookup 101 ||
+		fixture_error 'cannot seed site rule'
+done
+seed_marks_and_files || fixture_error 'cannot seed recovery state'
+policy_snapshot all >"$SC/armed" || fixture_error 'cannot read initial state'
+policy_snapshot site >"$SC/site" || fixture_error 'cannot read site reference'
 
-printf 'MODE="rule"\nSESSION_MODE="bogus"\n' >/etc/surflare/mode.conf
-_td_unk=0
-/bin/bash "$SC/wd_test.sh" --teardown 2>/dev/null || _td_unk=$?
-if [ "$_td_unk" -ne 0 ] && nft list table inet killswitch >/dev/null 2>&1 && nft list table inet sw_lan_tproxy >/dev/null 2>&1; then
-	ok "--teardown refuses and preserves household tables when SESSION_MODE=unknown"
-else
-	bad "--teardown failed open on SESSION_MODE=unknown (rc=$_td_unk)"
-fi
+policy_matches() {
+	policy_snapshot all >"$SC/after" || return 1
+	diff -u "$SC/$1" "$SC/after" >&2
+}
+for _mode in retired bogus; do
+	mode_conf "$_mode"
+	_td_rc=0
+	: >/dev/kmsg
+	/bin/bash /repo/surflare_watchdog.sh --teardown || _td_rc=$?
+	if [[ $_mode == retired && $_td_rc == 0 ]] && policy_matches armed; then
+		ok 'ordinary teardown preserves retired policy'
+	elif [[ $_mode == bogus && $_td_rc == 1 ]] &&
+		grep -Fq 'Teardown refused: unrecognized or unreadable' /dev/kmsg &&
+		policy_matches armed; then
+		ok 'ordinary teardown refuses unknown mode and preserves policy'
+	else
+		bad "ordinary teardown: mode=$_mode rc=$_td_rc or policy changed"
+	fi
+done
 
-cat >"$SC/procd_drive.sh" <<'EOF'
+# Run the shipped init functions in ash. Observe the watchdog argument and
+# its actual exit status; stop_service and deadman report through logger.
+mkdir -p "$SC/p-bin" /usr/local/sbin || fixture_error 'cannot set up init lab'
+export PROCD_LOG="$SC/procd.log"
+if ! cat >/usr/local/sbin/surflare_watchdog.sh <<'EOF'; then
 #!/bin/sh
-set -u
-_INIT="$1"
-_SC="$2"
-_SM_VAL="$3"
-awk '/^_session_mode\(\) \{/,/^}$/' "$_INIT" >"$_SC/p_sm.sh"
-awk '/^stop_service\(\) \{/,/^}$/' "$_INIT" >"$_SC/p_stop.sh"
-awk '/^deadman\(\) \{/,/^}$/' "$_INIT" >"$_SC/p_dead.sh"
-RESTART_MARKER="$_SC/p.restart"
-STOPPED_MARKER="$_SC/p.stopped"
-RESTARTING_FLAG="$_SC/p.restarting"
-export SURFLARE_MODE_CONF=/etc/surflare/mode.conf
-printf 'MODE="rule"\nSESSION_MODE="%s"\n' "$_SM_VAL" >/etc/surflare/mode.conf
-printf '999999\n' >/run/surflare_watchdog.pid
-: >"$_SC/procd_calls.log"
-logger() { :; }
-_full_teardown() { printf 'full_teardown\n' >>"$_SC/procd_calls.log"; /bin/bash "$_SC/wd_test.sh" --teardown-all; }
-timeout() { shift; "$@"; }
-surflare() { printf 'surflare:%s\n' "$*" >>"$_SC/procd_calls.log"; }
-killall() { :; }
-pgrep() { return 1; }
-rm -f "$STOPPED_MARKER"
-. "$_SC/p_sm.sh"
-. "$_SC/p_stop.sh"
-. "$_SC/p_dead.sh"
-stop_service
-deadman
+/repo/surflare_watchdog.sh "$@"
+rc=$?
+printf 'watchdog %s rc=%s\n' "$*" "$rc" >>"$PROCD_LOG"
+exit "$rc"
 EOF
-_procd_ok=1
-for _sm_test in " retired " "bogus"; do
-	rm -f "$SC/procd_calls.log" "$SC/p.stopped"
-	/bin/sh "$SC/procd_drive.sh" /repo/router/services/procd/surflare-watchdog "$SC" "$_sm_test"
-	if [ ! -f "$SC/p.stopped" ] || grep -qE '^full_teardown$|^surflare:' "$SC/procd_calls.log" ||
-		! nft list table inet killswitch >/dev/null 2>&1 ||
-		! nft list table inet sw_lan_tproxy >/dev/null 2>&1 ||
-		! nft list table inet surflare >/dev/null 2>&1; then
-		_procd_ok=0
-	fi
-done
-# Verify daemon cleanup() re-reads live MODE_CONF across surflare -> retired/unknown.
-awk '/^_read_session_mode\(\) \{/,/^}$/' /repo/surflare_watchdog.sh >"$SC/wd_clean_rsm.sh"
-awk '/^cleanup\(\) \{/,/^}$/' /repo/surflare_watchdog.sh >"$SC/wd_clean_fn.sh"
-_clean_live_ok=1
-for _cl_mode in "retired" "bogus" "retired-restart" "surflare"; do
-	_cl_sm="$_cl_mode"
-	rm -f "$SC/clean_calls.log" "$SC/c.restart"
-	if [ "$_cl_mode" = "retired-restart" ]; then
-		_cl_sm="retired"
-		: >"$SC/c.restart"
-	fi
-	printf 'MODE="rule"\nSESSION_MODE="%s"\n' "$_cl_sm" >/etc/surflare/mode.conf
-	bash -c '
-		_clean_sc="$1"
-		MODE_CONF=/etc/surflare/mode.conf
-		SESSION_MODE="surflare"
-		_cleanup_done=0
-		_instance_lock_acquired=1
-		RESTART_MARKER="$_clean_sc/c.restart"
-		PIDFILE="$_clean_sc/c.pid"
-		WATCHDOG_ACK_FILE="$_clean_sc/c.ack"
-		storm_sleep_pid=""
-		_hc_tmp=""
-		stop_packet_trace() { :; }
-		_stop_proxy_log_monitor() { :; }
-		_full_teardown() { printf "full_teardown\n" >>"$_clean_sc/clean_calls.log"; return 0; }
+	fixture_error 'cannot record watchdog invocations'
+fi
+cat >"$SC/p-bin/surflare" <<'EOF' || fixture_error 'vendor disconnect stub'
+#!/bin/sh
+printf 'surflare %s\n' "$*" >>"$PROCD_LOG"
+EOF
+chmod +x /usr/local/sbin/surflare_watchdog.sh "$SC/p-bin/surflare" ||
+	fixture_error 'cannot make init lab scripts executable'
+run_init() {
+	rm -f /run/surflare_watchdog.pid /run/surflare_watchdog.stopped || return 1
+	: >"$PROCD_LOG" || return 1
+	: >/dev/kmsg || return 1
+	PATH="$SC/p-bin:$PATH" busybox ash -c '
+		extra_command() { :; }
+		logger() { printf "%s\n" "$*" >>"$PROCD_LOG"; }
+		pgrep() { return 1; }
 		killall() { :; }
-		log() { :; }
-		. "$_clean_sc/wd_clean_rsm.sh"
-		. "$_clean_sc/wd_clean_fn.sh"
-		cleanup
-	' _ "$SC"
-	if [ "$_cl_mode" = "surflare" ]; then
-		grep -qx 'full_teardown' "$SC/clean_calls.log" || _clean_live_ok=0
-	elif [ -s "$SC/clean_calls.log" ] || [ -e "$SC/c.restart" ] ||
-		! nft list table inet killswitch >/dev/null 2>&1 ||
-		! nft list table inet sw_lan_tproxy >/dev/null 2>&1; then
-		_clean_live_ok=0
+		. /repo/router/services/procd/surflare-watchdog || exit 1
+		"$1"
+	' _ "$1" || return 1
+	if [[ $1 == stop_service ]]; then
+		[[ -f /run/surflare_watchdog.stopped ]]
+	else
+		[[ ! -e /run/surflare_watchdog.stopped ]]
+	fi
+}
+for _sm in ' retired ' bogus; do
+	mode_conf "$_sm"
+	_expected_sm=retired
+	[[ $_sm != bogus ]] || _expected_sm=unknown
+	for _actor in stop_service deadman; do
+		if run_init "$_actor" && grep -Fq "SESSION_MODE=$_expected_sm" "$PROCD_LOG" &&
+			! grep -Eq '^(watchdog|surflare) ' "$PROCD_LOG" && policy_matches armed; then
+			ok "$_actor preserves $_expected_sm policy without vendor calls"
+		else
+			bad "$_actor did not preserve $_expected_sm policy: $(cat "$PROCD_LOG")"
+		fi
+	done
+done
+# Stop the daemon after it takes its instance lock and before it installs
+# policy. The orphan lookup waits here so the test can change the live
+# config without racing startup. No firewall or cleanup function is stubbed.
+mkdir -p "$SC/stop-bin" || fixture_error 'cannot create daemon lab'
+ln -s /bin/false "$SC/stop-bin/surflare-proxy" || fixture_error 'proxy stub'
+ln -s /bin/true "$SC/stop-bin/killall" || fixture_error 'process stub'
+mkfifo "$SC/ready" "$SC/release" || fixture_error 'cannot create stop gates'
+cat >"$SC/stop-bin/pgrep" <<'EOF' || fixture_error 'orphan lookup stub'
+#!/bin/bash
+[[ $* == '-f surflare_watchdog.sh' ]] || exit 1
+printf 'ready\n' >"$STOP_LAB/ready" || exit 2
+IFS= read -rt 8 _ <"$STOP_LAB/release" || exit 2
+exit 1
+EOF
+chmod +x "$SC/stop-bin/pgrep" || fixture_error 'cannot run orphan lookup'
+stop_daemon() {
+	local boot=$1 live=$2 restart=${3:-no} msg lock_rc=0
+	local ready_fd release_fd
+	mode_conf "$boot"
+	rm -f /run/surflare_watchdog.restart || fixture_error 'stale restart marker'
+	if [[ $restart == yes ]]; then
+		touch /run/surflare_watchdog.restart || fixture_error 'restart marker'
+	fi
+	: >/dev/kmsg || fixture_error 'cannot reset kernel log'
+	exec {ready_fd}<>"$SC/ready" {release_fd}<>"$SC/release" ||
+		fixture_error 'cannot open stop gates'
+	STOP_LAB="$SC" PATH="$SC/stop-bin:$SC/p-bin:$PATH" \
+		/bin/bash /repo/surflare_watchdog.sh {ready_fd}>&- {release_fd}>&- &
+	WD_PID=$!
+	IFS= read -rt 8 msg <&"$ready_fd" && [[ $msg == ready ]] ||
+		fixture_error 'daemon never reached orphan lookup'
+	flock -n -E 75 /run/surflare_watchdog.instance.lock true || lock_rc=$?
+	[[ $lock_rc == 75 ]] || fixture_error 'daemon did not hold its instance lock'
+	mode_conf "$live"
+	kill -TERM "$WD_PID" || fixture_error 'cannot signal daemon'
+	printf 'go\n' >&"$release_fd" || fixture_error 'cannot release daemon'
+	wait "$WD_PID" || fixture_error 'daemon exited abnormally'
+	WD_PID=''
+	exec {ready_fd}>&- {release_fd}>&-
+	# The lab's kmsg file contains only the last write. The caller checks
+	# the final cleanup verdict alongside the kernel and file state.
+	[[ ! -e /run/surflare_watchdog.restart ]]
+}
+# Refuse a mixed-family DNS table without stranding independent cleanup.
+# Each init caller gets a complete armed fixture, not the prior caller's leftovers.
+nft -s list ruleset >"$SC/armed.nft" || fixture_error 'cannot save armed rules'
+restore_armed() {
+	local family
+	nft flush ruleset && nft -f "$SC/armed.nft" || return 1
+	for family in -4 -6; do
+		ip "$family" rule del pref 22441 fwmark 1 lookup 100 2>/dev/null || :
+	done
+	seed_marks_and_files || return 1
+	mode_conf retired
+	policy_snapshot site >"$SC/site"
+}
+for _actor in stop_service deadman; do
+	restore_armed || fixture_error 'cannot restore init policy'
+	mode_conf surflare
+	policy_snapshot dns-only >"$SC/dns-only" || fixture_error 'cannot read retained DNS'
+	if [[ $_actor == stop_service ]]; then
+		_msg='Service stopped: TEARDOWN FAILED'
+	else
+		_msg='could not finish orphan cleanup; nftables state may remain'
+	fi
+	if run_init "$_actor" && grep -Fxq 'watchdog --teardown rc=1' "$PROCD_LOG" &&
+		grep -Fq "$_msg" "$PROCD_LOG" &&
+		! grep -Fq 'LAN stays blocked' "$PROCD_LOG" &&
+		grep -Fq 'conflicting DNS enforcement table' /dev/kmsg &&
+		policy_matches dns-only; then
+		ok "$_actor preserves conflicting DNS and completes independent cleanup"
+	else
+		bad "$_actor mishandled the mixed DNS family: $(cat "$PROCD_LOG")"
 	fi
 done
-rm -f "$SC/clean_calls.log" "$SC/p.stopped"
-printf 'MODE="rule"\nSESSION_MODE="surflare"\n' >/etc/surflare/mode.conf
-/bin/sh "$SC/procd_drive.sh" /repo/router/services/procd/surflare-watchdog "$SC" "surflare"
-if [ ! -f "$SC/p.stopped" ] || ! grep -qx 'full_teardown' "$SC/procd_calls.log" ||
-	! grep -qx 'surflare:disconnect' "$SC/procd_calls.log"; then
-	_procd_ok=0
-fi
-# Standalone deadman() in surflare mode with live killswitch table (not already torn by stop_service).
-nft add table inet killswitch
-rm -f /run/surflare_watchdog.singleton.lock "$SC/procd_calls.log"
-printf '999999\n' >/run/surflare_watchdog.pid
-printf 'MODE="rule"\nSESSION_MODE="surflare"\n' >/etc/surflare/mode.conf
-/bin/sh -c '
-	set -u
-	_SC="$1"
-	export SURFLARE_MODE_CONF=/etc/surflare/mode.conf
-	logger() { :; }
-	_full_teardown() {
-		printf "full_teardown\n" >>"$_SC/procd_calls.log"
-		/bin/bash "$_SC/wd_test.sh" --teardown-all
-	}
-	. "$_SC/p_sm.sh"
-	. "$_SC/p_dead.sh"
-	deadman
-' _ "$SC"
-rm -f /run/surflare_watchdog.pid
-if ! grep -qx 'full_teardown' "$SC/procd_calls.log" ||
-	nft list table inet killswitch >/dev/null 2>&1; then
-	_procd_ok=0
-fi
-printf 'MODE="rule"\nSESSION_MODE="retired"\n' >/etc/surflare/mode.conf
-if [ "$_procd_ok" -eq 1 ] && [ "$_clean_live_ok" -eq 1 ]; then
-	ok "procd stop/deadman positive surflare+retired/unknown and live cleanup() mode re-read all pass"
+restore_armed || fixture_error 'cannot restore daemon policy'
+# Unlike the one-shot CLI, daemon exit also stops the proxy log monitor.
+# Its counters are removed even when the live mode preserves firewall policy.
+policy_snapshot daemon >"$SC/daemon" ||
+	fixture_error 'cannot read daemon policy'
+for _case in retired bogus retired-restart; do
+	seed_files "${monitor_files[@]}" || fixture_error 'cannot seed monitor files'
+	_live=$_case _restart=no _reported=$_case
+	case $_case in
+	retired-restart)
+		_live=retired
+		_reported=retired
+		_restart=yes
+		;;
+	bogus) _reported=unknown ;;
+	esac
+	if stop_daemon surflare "$_live" "$_restart" &&
+		grep -Fq "SESSION_MODE=$_reported, household tables preserved" /dev/kmsg &&
+		policy_matches daemon; then
+		ok "daemon stop preserves live $_case policy"
+	else
+		bad "daemon stop changed $_case policy or left a restart marker"
+		cat /dev/kmsg >&2
+	fi
+done
+
+seed_files "${monitor_files[@]}" || fixture_error 'cannot seed monitor files'
+mode_conf retired
+if /bin/bash /repo/surflare_watchdog.sh --teardown-all &&
+	policy_matches site; then
+	ok 'explicit teardown removes only owned retired policy and state'
 else
-	bad "procd or live cleanup() failed (procd=$_procd_ok clean=$_clean_live_ok calls=$(tr '\n' ',' <"$SC/procd_calls.log" 2>/dev/null))"
+	bad 'explicit teardown did not leave only the expected site state'
 fi
 
-/bin/bash "$SC/wd_test.sh" --teardown-all
-_left=$(nft list tables 2>/dev/null | grep -cE 'table (inet killswitch|inet cn_dns_direct|inet sw_lan_tproxy|ip dns_enforce|inet surflare|inet surflare_moat)$' || true)
-if [ "$_left" -eq 0 ]; then
-	ok "--teardown-all unconditionally removes all household nft tables"
-else
-	bad "--teardown-all left $_left tables behind"
-fi
+# Fresh, matching vendor state for each caller. A successful stop cannot
+# leave deadman an already empty ruleset that would pass without doing work.
+mode_conf surflare
+for _actor in stop_service deadman daemon; do
+	/bin/bash -c '
+		. /repo/surflare_watchdog.sh --source-only && _ensure_dns_enforce
+	' || fixture_error 'vendor DNS writer failed'
+	nft list table ip dns_enforce >/dev/null ||
+		fixture_error 'missing vendor ip DNS table'
+	for _table in killswitch cn_dns_direct sw_lan_tproxy surflare surflare_moat; do
+		nft add table inet "$_table" || fixture_error "cannot seed $_table"
+	done
+	seed_marks_and_files || fixture_error 'cannot seed vendor recovery state'
+	if [[ $_actor == daemon ]]; then
+		if stop_daemon surflare surflare &&
+			grep -Fq 'Stop: full teardown' /dev/kmsg && policy_matches site; then
+			ok 'daemon stop removes matching vendor policy and preserves site state'
+		else
+			bad 'daemon stop did not clean matching vendor state'
+			cat /dev/kmsg >&2
+		fi
+		continue
+	fi
+	if [[ $_actor == stop_service ]]; then
+		_msg='Service stopped: all nft tables removed'
+	else
+		_msg='Orphan killswitch removed'
+	fi
+	if run_init "$_actor" && grep -Fxq 'watchdog --teardown rc=0' "$PROCD_LOG" &&
+		grep -Fq "$_msg" "$PROCD_LOG" && policy_matches site &&
+		{ [[ $_actor != stop_service ]] ||
+			grep -Fxq 'surflare disconnect' "$PROCD_LOG"; }; then
+		ok "$_actor removes matching vendor policy and preserves site state"
+	else
+		bad "$_actor did not clean the matching vendor state: $(cat "$PROCD_LOG")"
+	fi
+done
+mode_conf retired
 
 # --- Case 3c: _cleanup_on_startup in retired mode refuses proxy adopt and clears stale session state ---
 cat >/work/bin/surflare <<'EOF'
@@ -1772,4 +1936,4 @@ fi
 rm -f /etc/surflare/mode.conf
 
 printf 'RESULT: %d passed, %d failed\n' "$PASS" "$FAIL"
-[ "$FAIL" -eq 0 ] && [ "$PASS" -eq 47 ]
+[ "$FAIL" -eq 0 ] && [ "$PASS" -eq 58 ]

@@ -4,7 +4,7 @@
 # Every number below depends on the shfmt version the gate runs, so that version is
 # pinned in .github/workflows/ci.yml (SHFMT_VERSION) and the CI job asserts it.
 62	diag-proxy-broken.sh
-480	install.sh
+450	install.sh
 2	laptop/services/openrc/surflare-early-detector
 6	laptop/services/openrc/surflare-watchdog
 295	laptop/surflare_early_detector.sh
@@ -51,8 +51,6 @@
 378	tests/ded-exit-inject.sh
 304	tests/probe_rca_test.sh
 12	tests/test_b1_invariants.sh
-40	tests/test_b2_invariants.sh
-34	tests/test_bypass_devices6.sh
 49	tests/test_cn_dns_direct.sh
 722	tests/test_cn_domain_interval_guard.sh
 237	tests/test_cn_probe_defer.sh
@@ -90,7 +88,6 @@
 28	tests/test_rps_hook.sh
 17	tests/test_rps_init.sh
 32	tests/test_rx_watch.sh
-49	tests/test_single_teardown.sh
 26	tests/test_singleton_wiring.sh
 60	tests/test_stats_backfill.sh
 32	tests/test_stats_node_label.sh

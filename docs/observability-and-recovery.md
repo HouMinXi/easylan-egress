@@ -20,7 +20,9 @@ Health checks run in two layers inside `HEALTH_MONITOR` (`CHECK_INTERVAL=30s` wh
 
 ## Split DNS, Non-Interval Hash Sets, and Range Guard
 
-`ip dns_enforce` (`filter` prerouting at `mangle - 20`) accepts port `53` traffic from `@vpn_bypass` clients or addressed to local router IPs (`fib daddr type local`), and rejects external `br-lan` port `53` attempts with Internet Control Message Protocol (ICMP) port-unreachable. Router `dnsmasq` (`:53`) forwards client queries to `SmartDNS` (`127.0.0.1:6053`):
+DNS enforcement uses `ip dns_enforce` with `SESSION_MODE=surflare` and `inet dns_enforce` with `SESSION_MODE=retired`. Both use a `filter` prerouting chain at `mangle - 20`, allow TCP/UDP port `53` addressed to the router (`fib daddr type local`), and allow IPv4 clients in `@vpn_bypass`. The `inet` table also allows IPv6 clients in `@vpn_bypass6`. Other external `br-lan` port `53` attempts receive `icmp` port-unreachable in the IPv4 table or `icmpx` port-unreachable in the dual-stack table. Inspect the selected family; an absent unselected family is not missing enforcement. Conflicting families or changed schemas are preserved and reported, not silently replaced.
+
+Router `dnsmasq` (`:53`) forwards client queries to `SmartDNS` (`127.0.0.1:6053`):
 
 - **Domestic Group**: Uses encrypted DNS over TLS (DoT `:853`) and DNS over HTTPS (DoH `:443`) upstreams. `inet cn_dns_direct` (`route -160`) stamps six Chinese DNS anycasts with `0xff` to bypass tunnels directly onto `pppoe-wan` (DoH hostnames rely on `@cn_output` matching once resolved). Answers populate dynamic nftsets across both `sw_lan_tproxy` and `killswitch`. Bootstrap plain-UDP servers (`-exclude-default-group`) resolve DoT/DoH hostnames cold.
 - **Foreign Group**: Sends UDP port `53` lookups through `inet surflare output`, steering queries across the active tunnel (`0x2` Zoro or `0x1` Surflare) to prevent domestic DNS poisoning and GeoDNS drift.

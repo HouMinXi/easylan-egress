@@ -70,9 +70,11 @@ LAN device (TCP/QUIC/DNS)
   v
 +----------------------------------------------------------+
 | dns_enforce prerouting (mangle-20)                       |
-|   vpn_bypass set? --------> accept (corporate VPN devs)  |
-|   DNS (UDP/TCP 53)? ------> reject (silent, no log)      |
-|   non-DNS? ---------------> fall through                  |
+|   vendor: IPv4 only; retired: IPv4 and IPv6              |
+|   not br-lan TCP/UDP 53? -> fall through                 |
+|   source bypass set? ----> accept                        |
+|   local destination? ----> accept                        |
+|   remaining DNS? --------> reject: port-unreachable      |
 +----------------------------------------------------------+
   |
   v
@@ -176,7 +178,7 @@ Router process (opkg, curl, SSH)
 | Table | Family | Chain | Priority | Role |
 |-------|--------|-------|----------|------|
 | `surflare_moat` | inet | prerouting | raw | WAN TCP FIN/RST monitor (window 78, log only) |
-| `dns_enforce` | ip | prerouting | mangle-20 | Force LAN DNS through router (silent reject) |
+| `dns_enforce` | ip in vendor mode; inet in retired mode | prerouting | mangle-20 | Enforce LAN TCP/UDP port 53: IPv4 only in vendor mode, both families in retired mode. Allow local destinations and source bypasses; reject the rest with port-unreachable. See [session modes](../../docs/zoro-and-sessionless.md#guarded-dns-transition) |
 | `sw_lan_tproxy` | inet | prerouting | mangle-10 | v4 LAN TCP tproxy + v6 TCP fast-reject + QUIC reject |
 | `surflare` | inet | output, prerouting | mangle | Router traffic routing + tproxy dispatch |
 | `killswitch` | inet | forward | filter-10 | LAN leak protection + IP audit log |
@@ -252,16 +254,18 @@ Default mode is counter + log only.  Touch
 
 ## DNS Enforcement
 
-`dns_enforce` silently rejects DNS queries (UDP/TCP port 53) from LAN
-devices that bypass the router's DNS.  This prevents DNS leaks from
-devices with hardcoded DNS servers (e.g. admin-PC .11 using 8.8.8.8).
+`dns_enforce` checks TCP/UDP port 53 arriving on `br-lan`: IPv4 only in
+vendor mode, and both IPv4 and IPv6 in retired mode. It accepts source
+bypasses and destinations local to the router, then rejects other queries
+with ICMP port-unreachable (`icmpx` for dual-stack). This is an explicit
+rejection, not a silent drop.
 
 No log output: DNS enforcement is a hygiene measure, not an IP leak
 indicator.  Logging it would produce noise (148+ entries per minute
 from admin-PC alone).
 
-The `vpn_bypass` set exempts corporate VPN devices (e.g. Mac .147) that
-need their own DNS for split-tunnel operation.
+The `vpn_bypass` source set exempts IPv4 devices that need their own DNS
+for split-tunnel operation; retired mode also has `vpn_bypass6` for IPv6.
 
 ## Tombstone / Restore Lifecycle
 

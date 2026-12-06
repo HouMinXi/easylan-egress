@@ -1,14 +1,14 @@
 # Files this repository installs on the router: <path in tree>:<path on box>:<mode>
-# One list, three readers: the drift check compares checksums against it, the
-# upgrade audit checks that sysupgrade keeps each one, and the reinstall tool
-# copies each one with the mode written here.  install.sh writes the same
-# destinations -- a path that appears in only one of the two is a box that
-# cannot be rebuilt from this tree.
+# Shared by the drift check, upgrade audit, deployment, reinstall and lint tools.
+# The reinstall tool copies every listed file with its declared mode.
+# install.sh has a separate, platform-specific file set; it does not consume
+# this list. Use router/UPGRADE.md for a manifest-driven router rebuild.
 #
 # /etc/surflare/ is deliberately absent: bypass-macs.conf in this tree
 # holds placeholder MACs while a real box holds the household's, so
 # installing it would replace working site config with examples.
 surflare_watchdog.sh:/usr/local/sbin/surflare_watchdog.sh:755
+router/lib/dns_transition.py:/usr/local/lib/surflare/dns_transition.py:644
 surflare_l4_probe.sh:/usr/local/sbin/surflare_l4_probe.sh:755
 surflare_log_health.sh:/usr/local/sbin/surflare_log_health.sh:755
 surflare-update.sh:/usr/local/sbin/surflare-update.sh:755

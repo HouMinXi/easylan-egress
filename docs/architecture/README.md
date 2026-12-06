@@ -2,6 +2,8 @@
 
 This directory contains the Scalable Vector Graphics (SVG) architecture diagrams for **EasyLAN Egress**. Each file uses layered system zones, orthogonal signal routing, and explicit protocol markers.
 
+The diagrams' `ip dns_enforce` labels describe vendor mode. Retired mode uses `inet dns_enforce` for both address families; the [main README](../../README.md) and [DNS transition guide](../zoro-and-sessionless.md#guarded-dns-transition) describe the current policy.
+
 - [surflare-arch-01-system.svg](surflare-arch-01-system.svg) (identical to [../architecture.svg](../architecture.svg)): Four-column system overview covering managed and bypassed LAN clients, kernel `nftables` chains and policy routing, user-space daemons and proxies, upstream WAN exits, and dual-route alerting.
 - [surflare-arch-02-state-machine.svg](surflare-arch-02-state-machine.svg): Boot sequence (`START=18` bootlock through `START=95` watchdog), dual `SESSION_MODE` state graphs (`surflare` session mode and `retired` sessionless mode), and the five-stage atomic bundle deployment and deadman rollback pipeline.
 - [surflare-arch-03-health-check.svg](surflare-arch-03-health-check.svg): Multi-plane detection (Surflare Layer 1 and Layer 2 probes, Zoro uplink monitoring, SmartDNS and `fw4` checks, and `scripts/easylan_client_probe.py`), synchronous pre-recovery snapshots (`_capture_first_fault()` writing `first_fault.json` and `current_episode.json` in parallel, separate from `diag_state.json`), and direct dual-route alerting (`deploy/x500/alert-bridge.py` with 24-hour class deduplication plus CN WAN ServerChan fallback).

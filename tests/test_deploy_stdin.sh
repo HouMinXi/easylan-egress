@@ -37,8 +37,10 @@ export LOG RROOT
 
 # Copy minimal bundle repo using real installed-files.list + real scripts/zoro-exit/etc,
 # replacing init.d/surflare-watchdog with a clean POSIX daemon stub for local REMOTE_ROOT.
-mkdir -p "$REPO_COPY/scripts" "$REPO_COPY/router/services/procd" "$REPO_COPY/router/rule"
+mkdir -p "$REPO_COPY/scripts" "$REPO_COPY/router/services/procd" "$REPO_COPY/router/rule" \
+	"$REPO_COPY/router/lib"
 cp scripts/installed-files.list "$REPO_COPY/scripts/installed-files.list"
+cp router/lib/dns_transition.py "$REPO_COPY/router/lib/dns_transition.py"
 cp router/zoro-exit "$REPO_COPY/router/zoro-exit"
 cp router/services/procd/surflare-bootlock "$REPO_COPY/router/services/procd/surflare-bootlock"
 cp router/rule/hotplug-nftables-20-surflare-lan-tproxy "$REPO_COPY/router/rule/hotplug-nftables-20-surflare-lan-tproxy"
