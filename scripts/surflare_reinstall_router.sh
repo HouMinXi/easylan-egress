@@ -3,13 +3,11 @@
 # Rebuild the router from this tree.
 #
 # A reboot keeps the box. A minor sysupgrade keeps what /etc/sysupgrade.conf
-# names. A major version jump is usually flashed clean, and then every file
-# this repository owns has to be put back by hand -- fourteen of them, plus
-# their modes, the cron entries and the init scripts that must be enabled.
-# That knowledge used to live in whatever the last person remembered.
+# names. A major version jump is usually flashed clean, and then the files
+# listed in scripts/installed-files.list need restoring with their declared
+# modes, cron entries and enabled init scripts.
 #
-# This reads the same scripts/installed-files.list the drift and upgrade checks
-# read, so the three tools can never disagree about what this repository owns.
+# The drift check, upgrade audit and installers share that file inventory.
 #
 # Usage: surflare_reinstall_router.sh [--remote HOST] [--mode rule|global] [--dry-run] [--no-restart]
 # Exit: 0 every file landed, 1 something failed, 2 bad arguments or missing list.
@@ -40,8 +38,6 @@ cd "$REPO" || exit 2
 
 pairs=$(grep -v '^#' "$LIST" | grep -v '^$' | sed "s|@MODE@|$MODE|")
 
-# A sysctl drop-in is data; everything else this tree installs is executable.
-
 PAIRFILE=$(mktemp) || exit 2
 trap 'rm -f "$PAIRFILE"' EXIT INT TERM
 failed=0
@@ -64,13 +60,25 @@ while IFS= read -r p; do
 		echo "would install $local_path -> $remote_path ($mode)"
 		continue
 	fi
+	if ! $SSH_CMD -n "$REMOTE" "umask 022; mkdir -p '${remote_path%/*}'" >/dev/null 2>&1; then
+		echo "FAILED: create parent for $remote_path" >&2
+		failed=$((failed + 1))
+		continue
+	fi
 	if ! $SCP_CMD -q "$local_path" "$REMOTE:$remote_path" >/dev/null 2>&1; then
 		echo "FAILED: $local_path -> $remote_path" >&2
 		failed=$((failed + 1))
+		continue
 	fi
 	$SSH_CMD -n "$REMOTE" "chmod $mode '$remote_path'" >/dev/null 2>&1 || \
 		{ echo "FAILED: chmod $remote_path" >&2; failed=$((failed + 1)); }
 done < "$PAIRFILE"
+
+# Do not enrol or restart services after an incomplete file transfer.
+if [ "$failed" -ne 0 ]; then
+	echo "RESULT: $failed steps failed out of $count files; nothing was started" >&2
+	exit 1
+fi
 
 # The services and cron lines are part of the install: a file in place but not
 # enabled is the state this box was in for months with a stale updater.
@@ -105,7 +113,7 @@ enrol "apply the backlog setting now" \
 enrol "assert the receive spread now" \
 	'/usr/local/sbin/surflare_rps_assert.sh || true'
 
-if [ -n "$RESTART" ]; then
+if [ "$failed" -eq 0 ] && [ -n "$RESTART" ]; then
 	enrol "restart the watchdog (it adopts a running proxy)" \
 		'/etc/init.d/surflare-watchdog restart'
 fi
@@ -114,10 +122,9 @@ if [ -n "$DRY_RUN" ]; then
 	echo "RESULT: dry run, $count files would be installed"
 	exit 0
 fi
-# The check has to come before anything that starts a service: a box that took
-# half the files is not a box to restart.
+# Propagate enrolment or restart failures without claiming a clean rebuild.
 if [ "$failed" -ne 0 ]; then
-	echo "RESULT: $failed steps failed out of $count files; nothing was started" >&2
+	echo "RESULT: $failed steps failed out of $count files; installation incomplete" >&2
 	exit 1
 fi
 echo "RESULT: $count files installed and the services enrolled"

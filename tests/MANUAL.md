@@ -36,3 +36,27 @@ counterfactual). The rest of `range_writer_lab.py` goes through
 Three files carry the `test_` prefix but are Python, so the suite never picks them up
 and the isolation check skips them: `test_bridge_dedup.py`, `test_probe_relays.py` and
 `test_ripe_fetch_wait.py`. They are listed here so they are not mistaken for coverage.
+
+## DNS native mutation adapter
+
+`test_dns_transition_mutation.py` exposes the same eighty-eight namespace cases as
+`test_dns_transition_entry.sh` to pytest and the native mutmut engine. It is an
+opt-in measurement path, not an additional eighty-eight cases in `scripts/run-tests.sh`.
+`test_dns_mutation_contract.py` checks the adapter's invalid-case and unavailable-lab
+handling. Run both explicitly with the qualified interpreter:
+
+```sh
+python -I -B -m pytest -p no:cacheprovider -q \
+    tests/test_dns_mutation_contract.py tests/test_dns_transition_mutation.py
+```
+
+The qualified environment uses Python 3.14, pytest 9.2.0 and mutmut 3.8.1 in a
+virtual environment outside `/usr` and `/usr/local`. Native mode uses
+`DNS_MUTATION_PYTHON` as an opt-in flag, mirrors that active interpreter into the
+private lab and forwards child hits into the native collector. The caller owns
+`DNS_MUTATION_LOG_ROOT`; it must be a fresh private evidence directory. A missing
+lab dependency or unavailable namespace aborts pytest with exit 2, not a mutation
+kill. The engine's exit label alone is not acceptance: join its original full key,
+stats-to-node mapping and the matching behavioral assertion receipt. Keep broad
+mutation sweeps separate from the ordinary shell suite; neither command above
+claims a whole-module mutation score.

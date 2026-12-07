@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end verification of versioned bundle deployment and rollback:
 #   1. Rejects bare unbundled single-file positional arguments
-#   2. Happy-path 6-file core bundle install + mode/hash/version checks + --all zero drift
+#   2. Happy-path core bundle install + mode/hash/version checks + --all zero drift
 #   3. Corrupt staged archive aborts before touching any live file
 #   4. Mid-swap partial failure rolls back already-swapped files immediately
 #   5. Post-restart daemon crash rolls back all bundle files and restores healthy v0 daemon
@@ -148,6 +148,7 @@ EOF
 
 CORE_DESTS=(
 	"/usr/local/sbin/surflare_watchdog.sh:surflare_watchdog.sh:755"
+	"/usr/local/lib/surflare/dns_transition.py:router/lib/dns_transition.py:644"
 	"/usr/bin/zoro-exit:router/zoro-exit:755"
 	"/etc/init.d/surflare-watchdog:router/services/procd/surflare-watchdog:755"
 	"/etc/init.d/surflare-bootlock:router/services/procd/surflare-bootlock:755"
@@ -308,7 +309,7 @@ else
 	fi
 fi
 
-# 2. Happy path 6-file bundle + --all full manifest with 0 drift
+# 2. Happy path core bundle + --all full manifest with 0 drift
 seed_v0_box
 mkdir -p "$TMP/case2_tmp"
 if printf 'y\n' | TMPDIR="$TMP/case2_tmp" DEPLOY_WAIT=1 DEPLOY_CONFIRM_TIMEOUT=10 DEPLOY_REPO="$V1_REPO" \
@@ -320,7 +321,7 @@ if printf 'y\n' | TMPDIR="$TMP/case2_tmp" DEPLOY_WAIT=1 DEPLOY_CONFIRM_TIMEOUT=1
 		[ ! -e "$RROOT/run/surflare_deploy.pending" ] &&
 		[ -z "$(ls -A "$TMP/case2_tmp")" ] &&
 		[ "$(cat "$RROOT/run/active_daemon_version")" = "v1" ]; then
-		ok "happy-path 6-file bundle install, restart, mode/hash verify, and deadman disarm pass"
+		ok "happy-path core bundle install, restart, mode/hash verify, and deadman disarm pass"
 	else
 		bad "happy-path post-state mismatch (rel=$_rel tmp=$(ls -A "$TMP/case2_tmp"))"
 	fi
@@ -381,7 +382,7 @@ else
 	fi
 fi
 
-# 5. Post-restart daemon crash rolls back all 6 files and recovers v0 daemon
+# 5. Post-restart daemon crash rolls back all core files and recovers v0 daemon
 seed_v0_box
 V1_CRASH="$TMP/repo_v1_crash"
 cp -rp "$V1_REPO" "$V1_CRASH"
@@ -402,7 +403,7 @@ else
 		[ "$(cat "$RROOT/etc/surflare/bundle-version")" = "v0-release" ] &&
 		[ "$(cat "$RROOT/run/active_daemon_version")" = "v0" ] &&
 		[ -n "$_pid5" ] && kill -0 "$_pid5" 2>/dev/null; then
-		ok "post-restart crash triggers full rollback of all 6 files and restores live v0 daemon"
+		ok "post-restart crash triggers full rollback of all core files and restores live v0 daemon"
 	else
 		bad "post-restart crash rollback failed: $(cat "$TMP/out5")"
 	fi
@@ -433,7 +434,7 @@ if [ "$_rb_done" -eq 1 ] &&
 	! ls "$RROOT"/tmp/surflare-deadman-*.log >/dev/null 2>&1 &&
 	[ -n "$_pid6" ] && kill -0 "$_pid6" 2>/dev/null &&
 	[ "$(cat "$RROOT/run/active_daemon_version")" = "v0" ]; then
-	ok "mid-install SSH disconnect automatically triggers deadman rollback of all 6 files + v0 daemon recovery"
+	ok "mid-install SSH disconnect automatically triggers deadman rollback of all core files + v0 daemon recovery"
 else
 	bad "disconnect deadman rollback failed (rb=$_rb_done wd_ver=$(cat "$RROOT/run/active_daemon_version" 2>/dev/null) out6=$(cat "$TMP/out6" 2>/dev/null) dm=$(cat "$RROOT"/etc/surflare/rollback-*/deadman.log 2>/dev/null) pend=$(cat "$RROOT/run/surflare_deploy.pending" 2>/dev/null || echo none))"
 fi
@@ -1951,7 +1952,7 @@ if [ -n "$_hp_sub_ash_pid" ]; then
 		_pin_ok=0
 	fi
 fi
-# Expanding from 6-file core install to --all must not leave dangling symlinks before current flips.
+# Expanding from core install to --all must not leave dangling symlinks before current flips.
 _exp_box="$TMP/exp_box"
 _exp_r0="$TMP/exp_r0"
 _exp_r1="$TMP/exp_r1"
@@ -1964,6 +1965,7 @@ import sys
 p = sys.argv[1]
 core = {
     "surflare_watchdog.sh",
+    "router/lib/dns_transition.py",
     "router/zoro-exit",
     "router/services/procd/surflare-bootlock",
     "router/services/procd/surflare-watchdog",
@@ -1971,7 +1973,7 @@ core = {
     "router/rule/hotplug-nftables-20-surflare-lan-tproxy",
 }
 keep = [l for l in open(p, encoding="utf-8") if l.strip() and not l.startswith("#") and l.split(":")[0] in core]
-assert len(keep) == 6
+assert len(keep) == 7
 open(p, "w", encoding="utf-8").writelines(keep)
 PYEOF
 cp -rp "$V1_REPO/." "$_exp_r1/"

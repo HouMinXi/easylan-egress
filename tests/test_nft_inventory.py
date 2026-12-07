@@ -273,7 +273,7 @@ class InventoryTest(unittest.TestCase):
                  'SHFMT': shfmt_path(),
                  'PYTHONDONTWRITEBYTECODE': '1'}, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('OK: 113 exact nft write sites', result.stdout)
+        self.assertIn('OK: 112 exact nft write sites', result.stdout)
         self.assertIn('OK: 22 exact nft write sites', result.stdout)
 
     def test_single_source_mode_selects_its_own_manifest(self):
@@ -285,7 +285,7 @@ class InventoryTest(unittest.TestCase):
                                 capture_output=True, text=True, env=env,
                                 check=False)
         self.assertEqual(daemon.returncode, 0, daemon.stdout + daemon.stderr)
-        self.assertIn('OK: 113 exact', daemon.stdout)
+        self.assertIn('OK: 112 exact', daemon.stdout)
         cli = subprocess.run([script, 'router/zoro-exit'], cwd=ROOT,
                              capture_output=True, text=True, env=env,
                              check=False)
@@ -317,8 +317,8 @@ class InventoryTest(unittest.TestCase):
             (ROOT / 'scripts' / 'nft-write-sites.json').read_text())
         wrapped = [x for x in manifest if x['wrapped']]
         plain = [x for x in manifest if not x['wrapped']]
-        self.assertEqual(len(manifest), 113)
-        self.assertEqual(len(wrapped), 7)
+        self.assertEqual(len(manifest), 112)
+        self.assertEqual(len(wrapped), 6)
         self.assertEqual(len(plain), 106)
         kinds = {'table/chain/set': 0, 'rule': 0, 'element': 0, 'other': 0}
         for site in plain:
@@ -331,27 +331,27 @@ class InventoryTest(unittest.TestCase):
                 kinds['table/chain/set'] += 1
             else:
                 kinds['other'] += 1
-        self.assertEqual(kinds['table/chain/set'], 38)
+        self.assertEqual(kinds['table/chain/set'], 39)
         self.assertEqual(kinds['rule'], 34)
-        self.assertEqual(kinds['element'], 15)
-        self.assertEqual(kinds['other'], 19)
+        self.assertEqual(kinds['element'], 12)
+        self.assertEqual(kinds['other'], 21)
         batches = [x for x in plain if re.search(r'(^|\s)-f(\s|$)', ' ' + x['command'])]
         wrappers = [x for x in plain if x in plain and x['command'].startswith(('nft ${@}', 'timeout'))]
-        self.assertEqual(len(batches), 16)
-        self.assertEqual(len(wrappers), 3)
+        self.assertEqual(len(batches), 18)
+        self.assertEqual(len(wrappers), 11)
         readme = ' '.join((ROOT / 'README.md').read_text().replace('`', '').split())
         # Anchored, because a bare substring lets a leading digit rewrite a
         # pinned count ("138 table/chain/set writes" contains "38 ...").
-        for phrase in ('38 table/chain/set writes', '34 rule writes',
-                       '15 element updates', '16 nft -f batch loads',
-                       '3 wrapper calls'):
+        for phrase in ('39 table/chain/set writes', '34 rule writes',
+                       '12 element updates', '18 nft -f batch loads',
+                       '11 wrapper calls'):
             self.assertRegex(readme, r'(?<![0-9])' + re.escape(phrase))
         # The wrapped/plain half of the same sentence is pinned too.
-        self.assertRegex(readme, r'(?<![0-9])113 enrolled sites')
-        self.assertRegex(readme, r'(?<![0-9])seven\s+are\s+wrapped')
+        self.assertRegex(readme, r'(?<![0-9])112 enrolled sites')
+        self.assertRegex(readme, r'(?<![0-9])six\s+are\s+wrapped')
         self.assertRegex(readme, r'(?<![0-9])106 break down')
         # Claims added for the defensive paths must be pinned too.
-        self.assertIn('Five kinds of daemon write', readme)
+        self.assertIn('DNS enforcement, bypass reconciliation and full teardown', readme)
         self.assertIn('_DNS_CLEANUP_MAX_DEFERRALS (default 3)', readme)
         self.assertIn('_DNS_CLEANUP_MIN_DEFER_SECS (default 60)', readme)
         self.assertIn('/run/surflare_dns_cleanup_defer', readme)
@@ -416,5 +416,5 @@ class InventoryTest(unittest.TestCase):
 if __name__ == '__main__':
     program = unittest.main(exit=False)
     if program.result.testsRun != 32:
-        raise SystemExit('Expected 32 inventory cases, ran %d' % program.result.testsRun)
+        raise SystemExit(f'Expected 32 inventory cases, ran {program.result.testsRun}')
     raise SystemExit(0 if program.result.wasSuccessful() else 1)

@@ -61,7 +61,7 @@ Kernel packet filtering divides across seven core routing and firewall tables (a
 | `surflare` | `inet` (`route -150`; `priority mangle` on `route`/`filter` chains in `retired` mode) | Watchdog + `zoro-exit` | Routes router-originated outbound packets to table `100` (`0x1`) or table `101` (`0x2`) and supplies the `retired` output substrate |
 | `killswitch` | `inet` (`filter -10` fwd, `filter +20` out) | Watchdog + `zoro-exit` | Drops unexempted router `output` traffic during outages and enforces mirror-set checks on `forward` |
 | `surflare_boot_lock` | `inet` (`forward -200`) | `surflare-bootlock` (`START=18`) | Locks non-LAN forwarding during early boot before `firewall` and the watchdog initialize |
-| `dns_enforce` | `ip` (`mangle -20`) | Watchdog | Accepts `@vpn_bypass` or local router destinations on port `53` and rejects external port `53` queries with Internet Control Message Protocol (ICMP) port-unreachable |
+| `dns_enforce` | `ip` for `surflare`, `inet` for `retired` (`mangle -20`) | Watchdog | Allows local router DNS and per-family bypass sets (`@vpn_bypass`, plus `@vpn_bypass6` in `retired`); rejects other LAN port `53` queries with `icmp` or dual-stack `icmpx` port-unreachable |
 | `cn_dns_direct` | `inet` (`route -160`) | Watchdog | Marks domestic upstream DNS over TLS (DoT) and DNS over HTTPS (DoH) queries to six Chinese DNS anycasts with `0xff` so SmartDNS bypasses tunnels |
 | `fw4` | `inet` (`srcnat_wan`) | OpenWrt `firewall4` | Supplies WAN Network Address Translation (NAT) masquerading for returned domestic and bypass flows; health-checked every `300s` with `firewall reload` first and `firewall restart` fallback |
 
@@ -69,10 +69,20 @@ Kernel packet filtering divides across seven core routing and firewall tables (a
 
 ### Install Packages and Service Units
 
+Run from the root of the checked-out repository. On a systemd Linux host:
+
 ```bash
 chmod +x install.sh
 sudo ./install.sh
 ```
+
+On a fresh OpenWrt / iStoreOS router, run as root and select both fields explicitly. This example keeps the Surflare session in rule mode:
+
+```bash
+SURFLARE_MODE=rule SURFLARE_SESSION_MODE=surflare bash ./install.sh
+```
+
+`SURFLARE_MODE` accepts `rule` or `global`; `SURFLARE_SESSION_MODE` accepts `surflare` or `retired`. A reinstall uses the existing complete pair in `/etc/surflare/mode.conf` and rejects conflicting environment values. A legacy file containing only `MODE`, or a missing file on an installed router, requires a verified migration before reinstalling. Do not delete it to make the installation look fresh. Changing the session on a running router requires the guarded transition described in [Sessionless operation](docs/zoro-and-sessionless.md), not an installer override.
 
 On systemd Linux hosts (`Fedora`, `Ubuntu`, `Debian`, `Arch`, `Red Hat Enterprise Linux (RHEL)`, `openSUSE`), the installer sets up host-mode services and laptop diagnostic watchers. On OpenWrt / iStoreOS `procd` routers, the installer deploys `surflare-bootlock` (`START=18`), `surflare-watchdog` (`START=95`), the firewall hotplug script, and `/usr/bin/zoro-exit`. Full distribution support and runtime package lists appear in [Operations, Atomic Deployment, and Constraints](docs/operations-and-deployment.md).
 
@@ -141,13 +151,13 @@ See [Operations, Atomic Deployment, and Constraints](docs/operations-and-deploym
 
 ## Verification, Lock Coverage, and Formatting Contracts
 
-`tests/test_nft_inventory.py` and `scripts/check-nft-locked-writes.sh` verify alignment between runtime code and documentation. `on`, `off`, and `ensure` in `/usr/bin/zoro-exit` share `/var/lock/zoro-exit.lock` with the daemon. CLI contention waits about four seconds, then exits `4` with `health=busy`. The CLI holds that lock across each full mutation, while the daemon acquires it at seven enrolled write sites through `nft_apply_locked` and wraps DNS fallback cleanup around listing and deletion. Of the 113 enrolled sites in `scripts/nft-write-sites.json`, seven are wrapped and the other 106 break down as 38 table/chain/set writes, 34 rule writes, 15 element updates, 16 `nft -f` batch loads and 3 wrapper calls.
+`tests/test_nft_inventory.py` and `scripts/check-nft-locked-writes.sh` compare enrolled command sites with the source and the counts documented here. `on`, `off`, and `ensure` in `/usr/bin/zoro-exit` share `/var/lock/zoro-exit.lock` with six daemon call sites through `nft_apply_locked`. CLI contention waits about four seconds, then exits `4` with `health=busy`. DNS fallback cleanup holds that lock across listing and deletion. Of the 112 enrolled sites in `scripts/nft-write-sites.json`, six are wrapped by `nft_apply_locked`; the other 106 break down as 39 table/chain/set writes, 34 rule writes, 12 element updates, 18 `nft -f` batch loads and 3 other commands. Within those 106 sites, 11 wrapper calls use a variable argument list or `timeout`; this overlapping count is not an additional category. Enrollment detects source drift, not lock ownership: separate runtime tests check the locks.
 
 Three outcomes during DNS fallback cleanup increment a deferred tick counter stored in `/run/surflare_dns_cleanup_defer` instead of an in-memory shell variable (`connect_vpn` runs in a subshell whose state clears on exit): lock setup failure (exit `70`), contention (exit `75`), or missing `flock` (exit `126` or `127`). When the count reaches `_DNS_CLEANUP_MAX_DEFERRALS (default 3)` and the first deferral is at least `_DNS_CLEANUP_MIN_DEFER_SECS (default 60)` old, the next attempt cleans without holding the lock and logs the escalation. A successful cleanup removes `/run/surflare_dns_cleanup_defer`. For Zoro service shutdown failures, `zoro-exit off` exits `5` with `reason=service-stop-failed`.
 
-Five kinds of daemon write run outside the shared lock because each owns an isolated table or exclusive lifecycle step: full teardown on normal stop or `--teardown`, early boot-lock removal (`destroy table inet surflare_boot_lock`), set element pre-population such as `bypass_src`, isolated rule inserts or deletes for DNS fallback exemptions and `surflare_moat`, and standalone table lifecycle writes (`_setup_kernel_moat` and `delete table inet killswitch_swap` inside `_update_killswitch_server_ips`). Complete behavioral contracts for `zoro-exit`, DNS cleanup, and `check-nft-locked-writes.sh` appear in [Zoro Manual Exit and Sessionless Operation](docs/zoro-and-sessionless.md) and [Operations, Atomic Deployment, and Constraints](docs/operations-and-deployment.md).
+DNS enforcement, bypass reconciliation and full teardown acquire `/var/lock/zoro-exit.lock` through the DNS transaction wrapper before inspecting or changing the selected `dns_enforce` family. Ordinary repair refuses a conflicting family; only the explicit `--dns-transition apply|rollback|reconcile` entry can perform or reconcile a guarded cross-family replacement. Other daemon writes retain their existing lifecycle or shared-lock rules, including boot-lock removal, DNS fallback exemptions and `surflare_moat` updates. The write-site inventory alone does not prove their lock coverage. Existing `zoro-exit`, DNS cleanup and source-inventory contracts are described in [Zoro Manual Exit and Sessionless Operation](docs/zoro-and-sessionless.md) and [Operations, Atomic Deployment, and Constraints](docs/operations-and-deployment.md).
 
-`scripts/shfmt-baseline.txt` records the existing exempted shell drift (`114` files, `12836` diff lines), while `scripts/check-shfmt.sh` scans all tracked shell scripts so no file adds formatting drift. [GitHub Actions continuous integration (CI)](.github/workflows/ci.yml) runs `static gates` (`shfmt`, `shellcheck`, and `check-nft-locked-writes.sh`) and `offline suite` (`scripts/run-tests.sh`) on pushes and pull requests without a `paths` filter. Run formatting, write-site drift, and behavioral checks before submitting changes:
+`scripts/shfmt-baseline.txt` records per-file counts for existing exempted shell drift, while `scripts/check-shfmt.sh` scans all tracked shell scripts so no file adds formatting drift. [GitHub Actions continuous integration (CI)](.github/workflows/ci.yml) runs `static gates` (`shfmt`, `shellcheck`, and `check-nft-locked-writes.sh`) and `offline suite` (`scripts/run-tests.sh`) on pushes and pull requests without a `paths` filter. Run formatting, write-site drift, and behavioral checks before submitting changes:
 
 ```bash
 ./scripts/check-shfmt.sh
