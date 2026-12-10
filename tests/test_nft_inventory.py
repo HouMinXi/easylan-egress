@@ -274,7 +274,7 @@ class InventoryTest(unittest.TestCase):
                  'PYTHONDONTWRITEBYTECODE': '1'}, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('OK: 112 exact nft write sites', result.stdout)
-        self.assertIn('OK: 22 exact nft write sites', result.stdout)
+        self.assertIn('OK: 23 exact nft write sites', result.stdout)
 
     def test_single_source_mode_selects_its_own_manifest(self):
         env = {'PATH': '/usr/local/bin:/usr/bin:/bin',
@@ -290,7 +290,7 @@ class InventoryTest(unittest.TestCase):
                              capture_output=True, text=True, env=env,
                              check=False)
         self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
-        self.assertIn('OK: 22 exact', cli.stdout)
+        self.assertIn('OK: 23 exact', cli.stdout)
         stranger = subprocess.run([script, 'tests/test_nft_inventory.sh'],
                                   cwd=ROOT, capture_output=True, text=True,
                                   env=env, check=False)
