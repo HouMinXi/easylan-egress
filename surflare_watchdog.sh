@@ -1075,138 +1075,29 @@ _smartdns_pid_still_matches() {
 _smartdns_probe() {
 	local _port="${SMARTDNS_PORT:-6053}"
 	local _domain="${SMARTDNS_PROBE_DOMAIN:-baidu.com}"
-	local _mode="${3:-}"
+	local _mode="${3:-}" _helper _cap=3
+	if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ]; then
+		_cap=$((${_SMARTDNS_TRANSACTION_DEADLINE:-0} - SECONDS - 1))
+		[ "$_cap" -gt 0 ] || return 1
+		[ "$_cap" -le 3 ] || _cap=3
+	fi
 	[ "$#" -ge 1 ] && _port="$1"
 	[ "$#" -ge 2 ] && _domain="$2"
-	case "$_port" in
-	'' | *[!0-9]*) return 3 ;;
-	esac
-	if [ -z "$_domain" ] || [ "$_port" -lt 1 ] || [ "$_port" -gt 65535 ] || [ "$_port" -eq 53 ]; then
+	case "$_port" in '' | *[!0-9]*) return 3 ;; esac
+	if [ -z "$_domain" ] || [ "$_port" -lt 1 ] ||
+		[ "$_port" -gt 65535 ] || [ "$_port" -eq 53 ]; then
 		log "WARN: refusing SmartDNS probe on invalid or port-53 target (${_port})"
 		return 3
 	fi
-	timeout -k 1 3 python3 - "$_port" "$_domain" "$_mode" <<'PY'
-import os
-import socket
-import struct
-import sys
-
-qname = sys.argv[2].strip().rstrip(".")
-if not qname or len(qname) > 253:
-    sys.exit(3)
-qbuf = bytearray()
-for label in qname.split("."):
-    try:
-        raw_lbl = label.encode("ascii", errors="strict") if label else b""
-    except UnicodeEncodeError:
-        sys.exit(3)
-    if not raw_lbl or len(raw_lbl) > 63:
-        sys.exit(3)
-    qbuf.append(len(raw_lbl))
-    qbuf.extend(raw_lbl)
-qbuf.append(0)
-if len(sys.argv) > 3 and sys.argv[3] == "--validate":
-    sys.exit(0)
-question = bytes(qbuf) + b"\x00\x01\x00\x01"
-
-ident = os.urandom(2)
-query = ident + struct.pack(">5H", 0x0100, 1, 0, 0, 0) + question
-try:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(2)
-        sock.connect(("127.0.0.1", int(sys.argv[1])))
-        sock.send(query)
-        reply = sock.recv(4096)
-except OSError:
-    sys.exit(1)
-
-end = 12 + len(question)
-if len(reply) < end or reply[:2] != ident or reply[12:end].lower() != question.lower():
-    sys.exit(1)
-flags, questions, answers = struct.unpack_from(">3H", reply, 2)
-if flags & 0xf800 != 0x8000 or questions != 1:
-    sys.exit(1)
-if flags & 0x020f or not answers:
-    sys.exit(2)
-
-names = {}
-
-
-def read_name(pos, limit):
-    labels = []
-    offsets = []
-    while True:
-        if pos >= limit:
-            raise ValueError("incomplete name")
-        start = pos
-        size = reply[pos]
-        pos += 1
-        if size & 0xc0 == 0xc0:
-            if pos >= limit:
-                raise ValueError("incomplete pointer")
-            target = ((size & 0x3f) << 8) | reply[pos]
-            if target >= start or target not in names:
-                raise ValueError("pointer is not a prior name boundary")
-            offsets.append((start, len(labels)))
-            labels.extend(names[target])
-            pos += 1
-            break
-        if size > 63 or pos + size > limit:
-            raise ValueError("invalid label")
-        offsets.append((start, len(labels)))
-        if not size:
-            break
-        labels.append(reply[pos:pos + size].lower())
-        pos += size
-    if sum(len(label) + 1 for label in labels) + 1 > 255:
-        raise ValueError("expanded name too long")
-    name = tuple(labels)
-    for offset, index in offsets:
-        names[offset] = name[index:]
-    return name, pos
-
-
-try:
-    queried, question_end = read_name(12, end - 4)
-    if question_end != end - 4:
-        raise ValueError("invalid question name")
-    pos = end
-    addresses = set()
-    aliases = {}
-    for _ in range(answers):
-        owner, pos = read_name(pos, len(reply))
-        if pos + 10 > len(reply):
-            raise ValueError("incomplete record header")
-        kind, cls, _, size = struct.unpack_from(">HHIH", reply, pos)
-        pos += 10
-        data_end = pos + size
-        if data_end > len(reply):
-            raise ValueError("incomplete record data")
-        if cls == 1 and kind == 1:
-            if size != 4:
-                raise ValueError("invalid A record size")
-            addresses.add(owner)
-        elif cls == 1 and kind == 5:
-            target, target_end = read_name(pos, data_end)
-            if target_end != data_end:
-                raise ValueError("trailing CNAME data")
-            if owner in aliases and aliases[owner] != target:
-                raise ValueError("conflicting CNAME targets")
-            aliases[owner] = target
-        pos = data_end
-    if addresses.intersection(aliases):
-        raise ValueError("CNAME owner also has an A record")
-    current = queried
-    seen = set()
-    while current in aliases:
-        if current in seen:
-            raise ValueError("CNAME cycle")
-        seen.add(current)
-        current = aliases[current]
-except ValueError:
-    sys.exit(2)
-sys.exit(0 if current in addresses else 2)
-PY
+	_helper="${SMARTDNS_EXIT_HELPER:-${BUNDLE_SELF_ROOT:-}/usr/local/lib/surflare/smartdns_exit.py}"
+	[ -r "$_helper" ] || return 3
+	if [ "$_mode" = --validate ]; then
+		timeout -k 1 "$_cap" python3 "$_helper" validate 127.0.0.1 "$_port" "$_domain" A >/dev/null 2>&1
+	elif [ "$_mode" = --unavailable ]; then
+		timeout -k 1 "$_cap" python3 "$_helper" probe 127.0.0.1 "$_port" "$_domain" A 2 --expect-unavailable >/dev/null 2>&1
+	else
+		timeout -k 1 "$_cap" python3 "$_helper" probe 127.0.0.1 "$_port" "$_domain" A 2 >/dev/null 2>&1
+	fi
 }
 
 # Probe SmartDNS primary target, falling back to the domestic anchor domain
@@ -1215,6 +1106,24 @@ _smartdns_probe_with_fallback() {
 	local _vpn_health="${1:-unknown}"
 	local _rc=0 _dom_fb
 	_SMARTDNS_USED_DOMESTIC_FB=0
+	if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ]; then
+		_dom_fb="${SMARTDNS_DOMESTIC_PROBE_DOMAIN:-baidu.com}"
+		_smartdns_probe "${SMARTDNS_PORT:-6053}" "$_dom_fb" || return $?
+		if [ "$_SMARTDNS_TARGET_MODE" = blocked ]; then
+			_smartdns_probe "${SMARTDNS_PORT:-6053}" "${SMARTDNS_FOREIGN_PROBE_DOMAIN:-cloudflare.com}" --unavailable
+			return $?
+		fi
+		_smartdns_probe "${SMARTDNS_PORT:-6053}" "${SMARTDNS_FOREIGN_PROBE_DOMAIN:-cloudflare.com}" || _rc=$?
+		if [ "$_rc" -ne 0 ] && [ "$_rc" -ne 3 ]; then
+			case "$_vpn_health" in
+			LOCAL_FAIL | TCP_BLOCK | CN | PROXY_BROKEN | timeout)
+				_SMARTDNS_USED_DOMESTIC_FB=1
+				return 0
+				;;
+			esac
+		fi
+		return "$_rc"
+	fi
 	_smartdns_probe "${SMARTDNS_PORT:-6053}" "${SMARTDNS_PROBE_DOMAIN:-baidu.com}" >/dev/null 2>&1 || _rc=$?
 	if [ "$_rc" -eq 0 ] || [ "$_rc" -eq 3 ]; then
 		return "$_rc"
@@ -1244,6 +1153,7 @@ _smartdns_config_ctl() {
 		"${SMARTDNS_UCI_CONF:-/etc/config/smartdns}" \
 		"${SMARTDNS_CONF_DIR:-/etc/smartdns}" \
 		"${SMARTDNS_RENDERED_CONF:-/var/etc/smartdns/smartdns.conf}" \
+		"${SMARTDNS_EXIT_HELPER:-${BUNDLE_SELF_ROOT:-}/usr/local/lib/surflare/smartdns_exit.py}" \
 		"$@" <<'PY'
 import hashlib
 import io
@@ -1264,8 +1174,25 @@ state_dir = sys.argv[2]
 uci_conf = sys.argv[3]
 conf_dir = sys.argv[4]
 rendered_conf = sys.argv[5]
-arg6 = sys.argv[6] if len(sys.argv) > 6 else ""
-arg7 = sys.argv[7] if len(sys.argv) > 7 else ""
+exit_helper = sys.argv[6]
+arg6 = sys.argv[7] if len(sys.argv) > 7 else ""
+arg7 = sys.argv[8] if len(sys.argv) > 8 else ""
+DERIVED = "conf/selected-exit.conf"
+
+
+def selected_helper():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("smartdns_exit", exit_helper)
+    if spec is None or spec.loader is None:
+        raise ValueError("selected exit helper unavailable")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return helper
+
+
+def stable_files(files):
+    return {key: value for key, value in files.items() if key != DERIVED}
+
 
 meta_path = os.path.join(state_dir, "last-good.json")
 tar_path = os.path.join(state_dir, "last-good.tar.gz")
@@ -1498,7 +1425,7 @@ if action == "has-last-good":
 
 if action == "record-ledger":
     ensure_dir(state_dir, 0o700, enforce_leaf=True)
-    extra = sys.argv[6:]
+    extra = sys.argv[7:]
     if len(extra) < 10:
         sys.exit(1)
     entry = {
@@ -1528,6 +1455,7 @@ if action == "record-ledger":
 
 if action == "snapshot":
     files, issues = collect_live()
+    files = stable_files(files)
     ok, reason = check_preflight(files, issues)
     if not ok:
         print(reason)
@@ -1595,10 +1523,32 @@ if action == "restore":
         print(msg)
         sys.exit(2)
     live_files, issues = collect_live()
+    live_files = stable_files(live_files)
+    helper = selected_helper()
+    from pathlib import Path
+    selected = Path(conf_dir) / "selected-exit.conf"
+    receipt = Path(state_dir) / "activation.json"
+    custom = Path(conf_dir) / "custom.conf"
+    try:
+        custom_data = custom.read_bytes() if custom.is_file() else b""
+        managed = helper.enrollment_requested(
+            custom_data, selected.exists() or selected.is_symlink(), receipt.exists())
+        if managed:
+            helper.inspect_enrollment(Path(conf_dir), files=payloads,
+                                      rendered=Path(rendered_conf), prior=True)
+    except (OSError, ValueError) as exc:
+        print("restore_incompatible:" + str(exc))
+        sys.exit(5)
+    # A legacy archive is authenticated above in full, then its derived member
+    # is filtered for comparison, deletion and writes alike.
+    payloads = stable_files(payloads)
+    archived = {key: ("", data, int(meta["files"][key]["mode"]), 0)
+                for key, data in payloads.items()}
     preflight_ok, _ = check_preflight(live_files, issues)
-    if preflight_ok and compute_digest(live_files) == meta["digest"]:
+    if preflight_ok and compute_digest(live_files) == compute_digest(archived):
         print("already_matches")
         sys.exit(3)
+    helper.invalidate_activation(Path(state_dir))
 
     ensure_dir(state_dir, 0o700, enforce_leaf=True)
     rej_dir = os.path.join(state_dir, "rejected-config")
@@ -1624,7 +1574,7 @@ if action == "restore":
                 if os.path.islink(full):
                     continue
                 rel_sub = os.path.relpath(full, conf_dir).replace(os.sep, "/")
-                if is_skipped_name(rel_sub):
+                if is_skipped_name(rel_sub) or f"conf/{rel_sub}" == DERIVED:
                     continue
                 if f"conf/{rel_sub}" not in expected_conf_rels:
                     try:
@@ -1655,13 +1605,111 @@ if action == "status":
         "last_good_digest": meta.get("digest") if meta else "",
         "preflight_ok": ok,
         "preflight_msg": pre_msg,
-        "live_digest": compute_digest(live_files),
+        "live_digest": compute_digest(stable_files(live_files)),
     }
     print(json.dumps(out, sort_keys=True))
     sys.exit(0)
 
 sys.exit(2)
 PY
+}
+
+_smartdns_exit_mode() {
+	local _request=unset _session="${SESSION_MODE:-surflare}"
+	local _state="${ZORO_STATE_FILE:-/etc/zoro-exit.requested}"
+	if [ -e "$_state" ] || [ -L "$_state" ]; then
+		[ -f "$_state" ] && [ -r "$_state" ] || return 3
+		_request=$(tr -d ' \r' <"$_state") || return 3
+	fi
+	case "$_session:$_request" in
+	surflare:on | retired:on) printf 'zoro\n' ;;
+	surflare:off | surflare:unset) printf 'surflare\n' ;;
+	retired:off | retired:unset) printf 'blocked\n' ;;
+	*) return 3 ;;
+	esac
+}
+
+_smartdns_exit_ctl() {
+	local _action="${1:-inspect}" _mode="${2:-}" _ids="${3:-}"
+	local _helper _status _stable=unused
+	_helper="${SMARTDNS_EXIT_HELPER:-${BUNDLE_SELF_ROOT:-}/usr/local/lib/surflare/smartdns_exit.py}"
+	[ -r "$_helper" ] || {
+		log "WARN: selected DNS helper missing"
+		return 3
+	}
+	case "$_action" in
+	check | record | identity)
+		_status=$(_smartdns_config_ctl status) || return 3
+		_stable=$(printf '%s\n' "$_status" | python3 -c '
+import json, sys
+value = json.load(sys.stdin)
+if not value["preflight_ok"]:
+    print("activation_refused=" + value["preflight_msg"])
+    sys.exit(3)
+print(value["live_digest"])
+') || {
+			printf '%s\n' "$_stable"
+			return 3
+		}
+		[ -n "$_ids" ] || _ids=$(_smartdns_live_identities || true)
+		;;
+	esac
+	python3 "$_helper" ctl "$_action" \
+		"${SMARTDNS_CONF_DIR:-/etc/smartdns}" \
+		"${SMARTDNS_STATE_DIR:-/run/surflare/smartdns}" \
+		"${SMARTDNS_RENDERED_CONF:-/var/etc/smartdns/smartdns.conf}" \
+		"${SMARTDNS_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}" \
+		"$_mode" "$_stable" "$_ids" "${SMARTDNS_PROC_ROOT:-/proc}"
+}
+
+_smartdns_ensure_exit() {
+	local _mode="${1:-}" _status _prepared _rc=0
+	_status=$(_smartdns_exit_ctl inspect) || return 3
+	[ "$_status" != unmanaged ] || return 0
+	_prepared=$(_smartdns_exit_ctl prepare "$_mode") || return 3
+	_status=$(_smartdns_exit_ctl identity "$_mode") || {
+		printf '%s\n' "$_status"
+		return 3
+	}
+	if [ "$_prepared" != changed ]; then
+		_smartdns_exit_ctl check "$_mode" >/dev/null || _rc=$?
+		[ "$_rc" -ne 0 ] || return 0
+	fi
+	_smartdns_exit_ctl invalidate >/dev/null || return 3
+	return 4
+}
+
+_smartdns_switch_exit() {
+	local _mode="${1:-}" _status _before _after _rc=0
+	local _SMARTDNS_MANAGED=1 _SMARTDNS_TARGET_MODE="$_mode"
+	local _SMARTDNS_TRANSACTION_DEADLINE=$((SECONDS + 150))
+	_status=$(_smartdns_exit_ctl inspect) || return 3
+	[ "$_status" != unmanaged ] || return 0
+	_smartdns_exit_ctl prepare "$_mode" >/dev/null || return 3
+	_smartdns_exit_ctl check "$_mode" >/dev/null && return 0
+	_before=$(_smartdns_exit_ctl identity "$_mode") || return 3
+	_smartdns_exit_ctl invalidate >/dev/null || return 3
+	_smartdns_bounce_and_flush OK || _rc=$?
+	[ "$_rc" -eq 0 ] && [ "${_SMARTDNS_USED_DOMESTIC_FB:-0}" -eq 0 ] &&
+		[ "${_SMARTDNS_LAST_DNSMASQ_OK:-0}" -eq 1 ] || return 1
+	_after=$(_smartdns_exit_ctl identity "$_mode") || return 3
+	[ "$_before" = "$_after" ] || {
+		log "WARN: DNS configuration changed during activation"
+		return 3
+	}
+	_smartdns_config_ctl snapshot "$_SMARTDNS_LAST_POST_IDS" "$(date +%s)" >/dev/null || return 3
+	_smartdns_exit_ctl record "$_mode" "$_SMARTDNS_LAST_POST_IDS" >/dev/null
+}
+
+_smartdns_bounded_command() {
+	local _cap="$1" _remaining
+	shift
+	if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ]; then
+		_remaining=$((${_SMARTDNS_TRANSACTION_DEADLINE:-0} - SECONDS - 2))
+		[ "$_remaining" -gt 0 ] || return 1
+		[ "$_cap" -le "$_remaining" ] || _cap=$_remaining
+	fi
+	timeout -k 1 "$_cap" "$@"
 }
 
 # Remove stale persistent SmartDNS caches so poisoned entries do not survive restarts.
@@ -1684,11 +1732,17 @@ _smartdns_bounce_and_flush() {
 	local _tries="${SMARTDNS_SETTLE_TRIES:-15}"
 	local _sleep_s="${SMARTDNS_SETTLE_SLEEP:-0.2}"
 	local _max_s="${SMARTDNS_SETTLE_MAX_S:-4}"
-	local _pre_ids _entry _old_pid _old_ticks _wait_i
+	local _pre_ids _entry _old_pid _old_ticks _wait_i _restart_rc=0
 	local _try=0 _settled=0 _deadline _no_frac_sleep=0
 
 	case "$_init_to" in '' | *[!0-9]*) _init_to=15 ;; esac
 	case "$_dm_to" in '' | *[!0-9]*) _dm_to=10 ;; esac
+	if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ]; then
+		[ "$_init_to" -gt 0 ] && [ "$_init_to" -le 15 ] || _init_to=15
+		[ "$_dm_to" -gt 0 ] && [ "$_dm_to" -le 10 ] || _dm_to=10
+		_smartdns_exit_ctl prepare "$_SMARTDNS_TARGET_MODE" >/dev/null || return 3
+		_smartdns_exit_ctl invalidate >/dev/null || return 3
+	fi
 	case "$_tries" in '' | *[!0-9]*) _tries=15 ;; esac
 	case "$_max_s" in '' | *[!0-9]*) _max_s=4 ;; esac
 	case "$_sleep_s" in
@@ -1705,10 +1759,13 @@ _smartdns_bounce_and_flush() {
 	_pre_ids=$(_smartdns_live_identities || true)
 
 	if [ -x "$_init_s" ]; then
-		timeout -k 2 "$_init_to" "$_init_s" stop </dev/null >/dev/null 2>&1 9>&- 200>&- || true
+		_smartdns_bounded_command "$_init_to" "$_init_s" stop </dev/null >/dev/null 2>&1 8>&- 9>&- 200>&- || true
 	fi
 
 	for _entry in $_pre_ids; do
+		if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ] && [ "$SECONDS" -ge "$_SMARTDNS_TRANSACTION_DEADLINE" ]; then
+			return 1
+		fi
 		_old_pid="${_entry%%:*}"
 		_old_ticks="${_entry#*:}"
 		if _smartdns_pid_still_matches "$_old_pid" "$_old_ticks"; then
@@ -1731,15 +1788,33 @@ _smartdns_bounce_and_flush() {
 		fi
 	done
 
+	if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ]; then
+		for _entry in $_pre_ids; do
+			_smartdns_pid_still_matches "${_entry%%:*}" "${_entry#*:}" && return 1
+		done
+	fi
 	_smartdns_purge_caches
 	_ensure_smartdns_loader_fix
 
 	if [ -x "$_init_s" ]; then
-		timeout -k 2 "$_init_to" "$_init_s" start </dev/null >/dev/null 2>&1 9>&- 200>&- || true
+		_smartdns_bounded_command "$_init_to" "$_init_s" start </dev/null >/dev/null 2>&1 8>&- 9>&- 200>&- || _restart_rc=$?
+	else
+		_restart_rc=1
+	fi
+	if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ] && [ "$_restart_rc" -ne 0 ]; then
+		log "WARN: SmartDNS restart failed (rc=${_restart_rc})"
+		return 1
 	fi
 
+	if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ]; then
+		[ "$_max_s" -le 4 ] || _max_s=4
+		_sleep_s=0.2
+	fi
 	_deadline=$((SECONDS + _max_s))
 	while [ "$_try" -lt "$_tries" ]; do
+		if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ] && [ "$SECONDS" -ge "$_SMARTDNS_TRANSACTION_DEADLINE" ]; then
+			return 1
+		fi
 		_SMARTDNS_LAST_POST_IDS=$(_smartdns_live_identities || true)
 		_SMARTDNS_LAST_POST_RC=1
 		if [ -n "$_SMARTDNS_LAST_POST_IDS" ]; then
@@ -1769,13 +1844,16 @@ _smartdns_bounce_and_flush() {
 	done
 
 	if [ -x "$_dnsmasq_s" ]; then
-		if timeout -k 2 "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 9>&- 200>&-; then
+		if _smartdns_bounded_command "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 8>&- 9>&- 200>&-; then
 			_SMARTDNS_LAST_DNSMASQ_OK=1
 		else
 			log "WARN: dnsmasq restart failed during SmartDNS recovery"
 		fi
 	fi
 
+	if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ]; then
+		[ "$_SMARTDNS_LAST_DNSMASQ_OK" -eq 1 ] || return 1
+	fi
 	[ "$_settled" -eq 1 ]
 }
 
@@ -1790,7 +1868,19 @@ _smartdns_record_ledger() {
 _smartdns_exhausted_alert() {
 	local _body="${1:-}"
 	local _stamp_dir="${SMARTDNS_ALERT_STAMP_DIR:-${SMARTDNS_STATE_DIR:-/run/surflare/smartdns}}"
-	local _stamp="${_stamp_dir}/smartdns_exhausted.stamp"
+	local _purpose="${2:-exhausted}" _title _label _stamp
+	case "$_purpose" in
+	exhausted)
+		_title="SmartDNS recovery budget exhausted"
+		_label=exhaustion
+		;;
+	refused)
+		_title="SmartDNS configuration/activation refused"
+		_label=refusal
+		;;
+	*) return 3 ;;
+	esac
+	_stamp="${_stamp_dir}/smartdns_${_purpose}.stamp"
 	local _now _prev=0 _age _supp="${SMARTDNS_ALERT_SUPPRESS:-3600}"
 	case "$_supp" in '' | *[!0-9]*) _supp=3600 ;; esac
 	_age="$_supp"
@@ -1803,19 +1893,83 @@ _smartdns_exhausted_alert() {
 		[ "$_age" -lt 0 ] && _age="$_supp"
 	fi
 	if [ "$_age" -lt "$_supp" ]; then
-		log "SmartDNS exhaustion alert suppressed (${_age}s < ${_supp}s)"
+		log "SmartDNS ${_label} alert suppressed (${_age}s < ${_supp}s)"
 		return 0
 	fi
 	printf '%s\n' "$_now" >"$_stamp" 2>/dev/null || true
 	(
-		_deliver_alert "SmartDNS recovery budget exhausted" "$_body" "yes" "fault:smartdns"
-	) 9>&- 200>&- &
+		_deliver_alert "$_title" "$_body" "yes" "fault:smartdns"
+	) 8>&- 9>&- 200>&- &
 }
 
 # SmartDNS recovery controller: separates process liveness from :6053 lookup
 # progress, preserves last-verified OpenWrt configs, escalates past hung PIDs,
 # flushes dnsmasq on recovery, and enforces bounded episode + window budgets.
 _manage_smartdns() {
+	local _status _rc=0 _SMARTDNS_MANAGED=0
+	_status=$(_smartdns_exit_ctl inspect) || _status=managed
+	if [ "$_status" = unmanaged ]; then
+		_manage_smartdns_body "$@"
+		return $?
+	fi
+	local _lock="${SURFLARE_NFT_LOCK:-/var/lock/zoro-exit.lock}"
+	if ! command -v flock >/dev/null 2>&1 || ! true 2>/dev/null >>"$_lock"; then
+		log "WARN: cannot open SmartDNS switch lock"
+		return 3
+	fi
+	_manage_smartdns_locked "$@" 8>>"$_lock" || _rc=$?
+	return "$_rc"
+}
+
+_manage_smartdns_locked() {
+	local _rc=0 _detail _SMARTDNS_MANAGED=1 _SMARTDNS_TARGET_MODE
+	local _SMARTDNS_ACTIVATION_PENDING=0
+	local _SMARTDNS_TRANSACTION_DEADLINE=$((SECONDS + 150))
+	flock -n 8 || _rc=$?
+	case "$_rc" in
+	0) ;;
+	1)
+		log "SmartDNS activation deferred: switch lock busy"
+		return 4
+		;;
+	*)
+		log "WARN: SmartDNS switch lock failed (rc=${_rc})"
+		return 3
+		;;
+	esac
+	_SMARTDNS_TARGET_MODE=$(_smartdns_exit_mode) || {
+		log "WARN: SmartDNS activation refused: invalid requested/session mode"
+		_smartdns_exhausted_alert "Invalid requested/session mode" refused
+		return 3
+	}
+	_rc=0
+	_detail=$(_smartdns_ensure_exit "$_SMARTDNS_TARGET_MODE") || _rc=$?
+	case "$_rc" in
+	0) ;;
+	4) _SMARTDNS_ACTIVATION_PENDING=1 ;;
+	*)
+		log "WARN: SmartDNS activation refused: ${_detail:-configuration invalid}"
+		_smartdns_exhausted_alert "${_detail:-configuration invalid}" refused
+		return 3
+		;;
+	esac
+	_manage_smartdns_body "$@"
+}
+
+_smartdns_complete_activation() {
+	local _mode="$1" _before="$2" _after
+	[ "${_SMARTDNS_USED_DOMESTIC_FB:-0}" -eq 0 ] &&
+		[ "${_SMARTDNS_LAST_DNSMASQ_OK:-0}" -eq 1 ] || return 1
+	_after=$(_smartdns_exit_ctl identity "$_mode") || return 3
+	[ "$_before" = "$_after" ] || {
+		log "WARN: SmartDNS configuration changed during activation"
+		return 3
+	}
+	_smartdns_config_ctl snapshot "$_SMARTDNS_LAST_POST_IDS" "$(date +%s)" >/dev/null || return 3
+	_smartdns_exit_ctl record "$_mode" "$_SMARTDNS_LAST_POST_IDS" >/dev/null
+}
+
+_manage_smartdns_body() {
 	local _vpn_health="${1:-unknown}"
 	local _miss_thresh="${SMARTDNS_MISS_THRESHOLD:-2}"
 	local _rec_max="${SMARTDNS_RECOVERY_MAX:-3}"
@@ -1823,6 +1977,7 @@ _manage_smartdns() {
 	local _cur_ids _proc_ok=0 _probe_rc=1 _now _t _new_times="" _win_count=0
 	local _fault_reason _dm_to _dnsmasq_s
 	local _pre_ids _post_ids _post_rc _config_restored=0 _bounce_ok=0
+	local _activation_before="" _restore_rc=0 _restore_detail
 
 	case "$_miss_thresh" in '' | *[!0-9]* | 0) _miss_thresh=2 ;; esac
 	case "$_rec_max" in '' | *[!0-9]*) _rec_max=3 ;; esac
@@ -1855,7 +2010,14 @@ _manage_smartdns() {
 		fi
 	fi
 
-	if [ "$_proc_ok" -eq 1 ] && [ "$_probe_rc" -eq 0 ]; then
+	if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ] &&
+		[ "${_SMARTDNS_USED_DOMESTIC_FB:-0}" -eq 1 ] &&
+		[ "${_SMARTDNS_ACTIVATION_PENDING:-0}" -eq 0 ]; then
+		log "SmartDNS domestic anchor available; foreign resolution remains unverified"
+		return 4
+	fi
+	if [ "$_proc_ok" -eq 1 ] && [ "$_probe_rc" -eq 0 ] &&
+		[ "${_SMARTDNS_ACTIVATION_PENDING:-0}" -eq 0 ]; then
 		if [ "${_SMARTDNS_USED_DOMESTIC_FB:-0}" -eq 0 ]; then
 			_smartdns_config_ctl snapshot "$_cur_ids" "$_now" >/dev/null 2>&1 || true
 		fi
@@ -1863,8 +2025,11 @@ _manage_smartdns() {
 			_dnsmasq_s="${DNSMASQ_INIT_SCRIPT:-/etc/init.d/dnsmasq}"
 			_dm_to="${DNSMASQ_INIT_TIMEOUT:-10}"
 			case "$_dm_to" in '' | *[!0-9]*) _dm_to=10 ;; esac
+			if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ]; then
+				[ "$_dm_to" -gt 0 ] && [ "$_dm_to" -le 10 ] || _dm_to=10
+			fi
 			if [ -x "$_dnsmasq_s" ]; then
-				timeout -k 2 "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 9>&- 200>&- || true
+				_smartdns_bounded_command "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 8>&- 9>&- 200>&- || true
 			fi
 		fi
 		if [ "${_smartdns_misses:-0}" -ge "$_miss_thresh" ] ||
@@ -1878,7 +2043,10 @@ _manage_smartdns() {
 		return 0
 	fi
 
-	if [ "$_proc_ok" -eq 0 ]; then
+	if [ "${_SMARTDNS_ACTIVATION_PENDING:-0}" -eq 1 ]; then
+		_fault_reason="activation_pending"
+		_smartdns_misses=$_miss_thresh
+	elif [ "$_proc_ok" -eq 0 ]; then
 		_fault_reason="process not running"
 		_smartdns_misses=$_miss_thresh
 	else
@@ -1902,6 +2070,9 @@ _manage_smartdns() {
 		return 1
 	fi
 
+	if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ]; then
+		_activation_before=$(_smartdns_exit_ctl identity "$_SMARTDNS_TARGET_MODE") || return 3
+	fi
 	_smartdns_budget_exhausted=0
 	_smartdns_episode_attempts=$((${_smartdns_episode_attempts:-0} + 1))
 	_SMARTDNS_RECOVERY_TIMES="${_SMARTDNS_RECOVERY_TIMES:+$_SMARTDNS_RECOVERY_TIMES }$_now"
@@ -1916,8 +2087,29 @@ _manage_smartdns() {
 	_post_rc="${_SMARTDNS_LAST_POST_RC:-1}"
 
 	if [ -z "$_post_ids" ] || [ "$_post_rc" -ne 0 ]; then
-		if _smartdns_config_ctl restore >/dev/null 2>&1; then
+		_restore_rc=0
+		_restore_detail=$(_smartdns_config_ctl restore 2>&1) || _restore_rc=$?
+		case "$_restore_rc" in
+		5)
+			log "WARN: SmartDNS restore_incompatible: $_restore_detail"
+			_smartdns_record_ledger "$_now" "restore_incompatible" "$_pre_ids" "$_post_ids" \
+				"${_SMARTDNS_LAST_SIGKILL:-0}" 0 "${_SMARTDNS_LAST_DNSMASQ_OK:-0}" \
+				"$_smartdns_episode_attempts" "$_win_count" "restore_incompatible"
+			_smartdns_exhausted_alert "$_restore_detail" refused
+			return 3
+			;;
+		0 | 2 | 3) ;;
+		*)
+			log "WARN: SmartDNS restore failed (rc=$_restore_rc): $_restore_detail"
+			return 3
+			;;
+		esac
+		if [ "$_restore_rc" -eq 0 ]; then
 			_config_restored=1
+			if [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ]; then
+				_smartdns_exit_ctl prepare "$_SMARTDNS_TARGET_MODE" >/dev/null || return 3
+				_activation_before=$(_smartdns_exit_ctl identity "$_SMARTDNS_TARGET_MODE") || return 3
+			fi
 			log "WARN: SmartDNS recovery restored last-verified configuration"
 			if _smartdns_bounce_and_flush "$_vpn_health"; then
 				_bounce_ok=1
@@ -1929,6 +2121,9 @@ _manage_smartdns() {
 		fi
 	fi
 
+	if [ "$_bounce_ok" -eq 1 ] && [ "${_SMARTDNS_MANAGED:-0}" -eq 1 ]; then
+		_smartdns_complete_activation "$_SMARTDNS_TARGET_MODE" "$_activation_before" || _bounce_ok=0
+	fi
 	if [ "$_bounce_ok" -eq 1 ] && [ -n "$_post_ids" ] && [ "$_post_rc" -eq 0 ]; then
 		if [ "${_SMARTDNS_USED_DOMESTIC_FB:-0}" -eq 0 ]; then
 			_smartdns_config_ctl snapshot "$_post_ids" "$_now" >/dev/null 2>&1 || true
@@ -1980,7 +2175,7 @@ _run_observability_probes() {
 			_dm_to="${DNSMASQ_INIT_TIMEOUT:-10}"
 			case "$_dm_to" in '' | *[!0-9]*) _dm_to=10 ;; esac
 			if [ -x "$_dnsmasq_s" ]; then
-				timeout -k 2 "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 9>&- 200>&- || true
+				_smartdns_bounded_command "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 8>&- 9>&- 200>&- || true
 			fi
 			log "dnsmasq was dead, restart attempted"
 		fi
@@ -5670,6 +5865,14 @@ _zoro_mode_loss_alert() {
 				2>/dev/null 9>&- 200>&-) || _zoro_rc=$?
 			_zoro_health=$(printf '%s\n' "$_zoro_out" | sed -n 's/^health=//p' | head -1)
 			_zoro_why=$(printf '%s\n' "$_zoro_out" | sed -n 's/^reason=//p' | head -1)
+			if [ "$_zoro_rc:$_zoro_health:$_zoro_why" = 4:deferred:dns ]; then
+				[ -L "$_stamp_dir" ] || {
+					[ -L "$_zoro_rstamp" ] || rm -f "$_zoro_rstamp"
+					[ -L "$_stamp_dir/zoro_busy.count" ] || rm -f "$_stamp_dir/zoro_busy.count"
+				} || true
+				log "Zoro DNS handoff: SmartDNS recovery owns activation"
+				return 0
+			fi
 			if [ "$_zoro_rc" -eq 0 ]; then
 				case "$_zoro_health" in
 				repaired) log "Zoro primary restored (was missing: $_zoro_missing)" ;;
@@ -5699,6 +5902,16 @@ _zoro_mode_loss_alert() {
 					_zoro_rc=0
 					_zoro_recovery=$(timeout -k 1 25 "$_zoro_bin" on --repair \
 						2>/dev/null 9>&- 200>&-) || _zoro_rc=$?
+					_zoro_health=$(printf '%s\n' "$_zoro_recovery" | sed -n 's/^health=//p' | head -1)
+					_zoro_why=$(printf '%s\n' "$_zoro_recovery" | sed -n 's/^reason=//p' | head -1)
+					if [ "$_zoro_rc:$_zoro_health:$_zoro_why" = 4:deferred:dns ]; then
+						[ -L "$_stamp_dir" ] || {
+							[ -L "$_zoro_rstamp" ] || rm -f "$_zoro_rstamp"
+							[ -L "$_stamp_dir/zoro_busy.count" ] || rm -f "$_stamp_dir/zoro_busy.count"
+						} || true
+						log "Zoro DNS handoff: listener restored; SmartDNS recovery owns activation"
+						return 0
+					fi
 					if [ "$_zoro_rc" -eq 0 ]; then
 						case "$_zoro_recovery" in
 						*health=off*)

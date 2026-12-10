@@ -1,0 +1,1984 @@
+#!/usr/bin/env python3
+"""Exercise the shipped DNS observation function against controlled replies."""
+
+from pathlib import Path
+import re
+import shlex
+import socket
+import socketserver
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "router/zoro-exit"
+
+# Public fixture only; its private key is not retained.
+TEST_CA = b"""-----BEGIN CERTIFICATE-----
+MIIDADCCAeigAwIBAgIUB4HQbbRTjzS2K2SrX+phX1z9TZMwDQYJKoZIhvcNAQEL
+BQAwHzEdMBsGA1UEAwwUc2VsZWN0ZWQtZG5zLWZpeHR1cmUwIBcNMjYxMjA5MTgx
+NjEzWhgPMjEyNjExMTUxODE2MTNaMB8xHTAbBgNVBAMMFHNlbGVjdGVkLWRucy1m
+aXh0dXJlMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4s1rfCh5kg49
+/LxH5nC3VLfHMblFNyaT8oxtWZ7CCRmWCvxkz0VBgroN8sBvMK82FkXC4q0ZqQZK
+o+iXcL9StNH/z3BiK1gti2QzNS5DZ7jJZlSJtHP+LOzlpRibaU8MrZ7G4Abs+wfS
+j0DjuBN1sUyAM6i6moU4JhAkkJaQ2k1Ti2ZeTgWipaMk15x7E9acHlVXF1VLmojC
+JWqeyTZUOUkQEsCJY4RNYoumC5QdYUqj7YqQVtB1bt+DDu0EkNPXnUpIZu3lHSA3
+FdKm9xGSp+5bVoGYdH7BZM7u6OoP/Vcj/9MvYfGeoxVIr3vonIvqnCL4INoBkX3v
+yALxBBKQ3wIDAQABozIwMDAdBgNVHQ4EFgQUordavwB2h9hzoSA5Jfr3oq56fbEw
+DwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAYBhQhTsckAwSXOdV
+64/AZzxyYWQ3k6V1aNdiK1NDpGmvr0YIATMaUpW0vShatVj9lODqr4pV+YpDH4ZU
+fPyflfxIJ0rP8usVgkikyigRaQuy6b3qp5a8PZlpdWz9wj8nA5Um99hQJfxgECj7
+1l3cpb5FUrVEScRD8zU7VbZkecGyYbUc++4Ozd112XBGx93+PlfkRFnyjNnQa7eY
+Q07f/C229DHq103yXUDUHuWJ2nz0Pa3ass52ovAbPC/iavuispbhJrUjx2d7UU8F
+dU/zJDlAb1ZtHgcSaZWOTbkTwtJJQUmhmGcshyxzWrMLxUMl0owhnFiJKKOOjS3P
+oQXs1A==
+-----END CERTIFICATE-----
+"""
+
+
+def qname(name):
+    return (
+        b"".join(
+            bytes([len(part)]) + part.encode("ascii")
+            for part in name.split(".")
+        )
+        + b"\0"
+    )
+
+
+class Resolver(socketserver.BaseRequestHandler):
+    def handle(self):
+        query, sock = self.request
+        self.server.seen.append(query)
+        mode = getattr(self.server, "modes_by_question", {}).get(
+            query[12:], self.server.mode
+        )
+        if mode == "silent":
+            return
+        rcode = {"nxdomain": 3, "servfail": 2, "refused": 5}.get(mode, 0)
+        answers = 0
+        records = b""
+        if mode == "large":
+            answers = 300
+            records = (
+                b"\xc0\x0c"
+                + struct.pack(">HHIH", 1, 1, 30, 4)
+                + socket.inet_aton("192.0.2.80")
+            ) * answers
+        elif mode == "aaaa":
+            answers = 1
+            records = (
+                b"\xc0\x0c"
+                + struct.pack(">HHIH", 28, 1, 17, 16)
+                + socket.inet_pton(socket.AF_INET6, "2001:db8::80")
+            )
+        elif mode == "positive":
+            answers = 1
+            records = (
+                b"\xc0\x0c"
+                + struct.pack(">HHIH", 1, 1, 30, 4)
+                + socket.inet_aton("192.0.2.80")
+            )
+        elif mode == "cname":
+            target = qname("alias.example")
+            cname = (
+                b"\xc0\x0c"
+                + struct.pack(">HHIH", 5, 1, 30, len(target))
+                + target
+            )
+            address = (
+                target
+                + struct.pack(">HHIH", 1, 1, 30, 4)
+                + socket.inet_aton("192.0.2.81")
+            )
+            answers = 2
+            records = cname + address
+        tid = (
+            query[:2]
+            if mode != "wrong-id"
+            else bytes([query[0] ^ 1, query[1]])
+        )
+        response = tid + struct.pack(">5H", 0x8180 | rcode, 1, answers, 0, 0)
+        sock.sendto(response + query[12:] + records, self.client_address)
+
+
+class ResolverServer(socketserver.UDPServer):
+    allow_reuse_address = True
+
+    def __init__(self, address, handler):
+        self.seen = []
+        self.mode = "positive"
+        self.modes_by_question = {}
+        super().__init__(address, handler)
+
+
+class ProbeWireSemantics(unittest.TestCase):
+    def test_actual_probe_accepts_positive_answers_not_negative_rcodes(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        blocks = re.findall(r"^probe_dns\(\) \{\n.*?^\}", source, re.M | re.S)
+        self.assertEqual(len(blocks), 1)
+        cases = [
+            ("positive", 0),
+            ("large", 0),
+            ("cname", 0),
+            ("nxdomain", 2),
+            ("servfail", 2),
+            ("nodata", 2),
+            ("wrong-id", 1),
+            ("silent", 1),
+        ]
+        with tempfile.TemporaryDirectory(prefix="zoro-dns-wire-") as td:
+            with ResolverServer(("127.0.0.1", 0), Resolver) as server:
+                probe_port = server.server_address[1]
+                thread = threading.Thread(
+                    target=server.serve_forever,
+                    kwargs={"poll_interval": 0.02},
+                    daemon=True,
+                )
+                thread.start()
+                try:
+                    for mode, expected_rc in cases:
+                        with self.subTest(mode=mode):
+                            server.mode = mode
+                            script = (
+                                blocks[0]
+                                + "\n"
+                                + "DNSPY=/usr/bin/python3\n"
+                                + "DNS_PROBE_ADDR=127.0.0.1\n"
+                                + f"DNS_PROBE_PORT={probe_port}\n"
+                                + "DNS_HELPER="
+                                + shlex.quote(
+                                    str(ROOT / "router/lib/smartdns_exit.py")
+                                )
+                                + "\n"
+                                + "probe_dns\n"
+                                + "rc=$?\n"
+                                + "printf 'sent=%s\\n' \"$_probe_ran\"\n"
+                                + 'exit "$rc"\n'
+                            )
+                            env = {
+                                "PATH": "/usr/bin:/bin",
+                                "HOME": td,
+                                "TMPDIR": td,
+                            }
+                            before = len(server.seen)
+                            result = subprocess.run(
+                                ["/bin/bash", "-c", script],
+                                env=env,
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                            )
+                            self.assertEqual(
+                                len(server.seen), before + 1, result.stderr
+                            )
+                            self.assertEqual(result.stdout, "sent=1\n", mode)
+                            self.assertEqual(list(Path(td).iterdir()), [])
+                            query = server.seen[-1]
+                            self.assertEqual(query[4:6], b"\0\1")
+                            self.assertEqual(
+                                query[12:],
+                                qname("cloudflare.com") + b"\0\x01\0\x01",
+                            )
+                            self.assertEqual(
+                                result.returncode,
+                                expected_rc,
+                                f"{mode}: stderr={result.stderr}",
+                            )
+                            print(
+                                f"wire case={mode} rc={result.returncode} "
+                                f"sent=1 expected={expected_rc}",
+                                flush=True,
+                            )
+                finally:
+                    server.shutdown()
+                    thread.join(2)
+        self.assertEqual(SOURCE.read_text(encoding="utf-8"), source)
+
+    def test_check_reports_negative_wire_replies_as_measured_failures(self):
+        source = SOURCE.read_text()
+        names = ("probe_dns", "dns_probe_report", "do_check", "_do_check")
+        blocks = []
+        for name in names:
+            found = re.findall(
+                r"^" + re.escape(name) + r"\(\) \{\n.*?^\}",
+                source,
+                re.M | re.S,
+            )
+            self.assertEqual(len(found), 1, name)
+            blocks.append(found[0])
+        with tempfile.TemporaryDirectory(prefix="dns-check-wire-") as tmp:
+            with ResolverServer(("127.0.0.1", 0), Resolver) as server:
+                worker = threading.Thread(
+                    target=server.serve_forever,
+                    kwargs={"poll_interval": 0.02},
+                    daemon=True,
+                )
+                worker.start()
+                try:
+                    for mode, expected, rc in (
+                        ("positive", "ok", 0),
+                        ("cname", "ok", 0),
+                        ("nxdomain", "fail", 1),
+                        ("servfail", "fail", 1),
+                        ("nodata", "fail", 1),
+                    ):
+                        with self.subTest(mode=mode):
+                            server.mode = mode
+                            script = "\n".join(blocks) + """
+inspect_zoro_state() { _snapshot_chains=4; _snapshot_preserved=0; }
+rule_handles() { echo 7; }
+surflare_handle() { echo 8; }
+data_rule_ready() { return 0; }
+data_anchor() { echo 8; }
+dns_state() { echo ok; }
+route_ok() { return 0; }
+xray_up() { return 0; }
+probe_once() { _probe_code=204; return 0; }
+do_check
+"""
+                            before = len(server.seen)
+                            result = subprocess.run(
+                                ["/bin/bash", "-c", script],
+                                env={
+                                    "PATH": "/usr/bin:/bin",
+                                    "HOME": tmp,
+                                    "TMPDIR": tmp,
+                                    "DNSPY": "/usr/bin/python3",
+                                    "DNS_HELPER": str(
+                                        ROOT / "router/lib/smartdns_exit.py"
+                                    ),
+                                    "DNS_PROBE_ADDR": "127.0.0.1",
+                                    "DNS_PROBE_PORT": str(
+                                        server.server_address[1]
+                                    ),
+                                },
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                            )
+                            self.assertEqual(len(server.seen), before + 1)
+                            self.assertEqual(
+                                result.returncode, rc, result.stderr
+                            )
+                            lines = result.stdout.splitlines()
+                            self.assertEqual(
+                                [
+                                    s for s in lines
+                                    if s.startswith("probe_dns=")
+                                ],
+                                ["probe_dns=" + expected],
+                            )
+                            self.assertNotIn(
+                                "probe_dns_reason=probe-error", lines
+                            )
+                            self.assertIn("probe_dns_egress=unverified", lines)
+                            self.assertIn("dns_lan=not-checked", lines)
+                finally:
+                    server.shutdown()
+                    worker.join(2)
+
+    def test_probe_subprocess_failure_preserves_sent_classification(self):
+        block = re.findall(
+            r"^probe_dns\(\) \{\n.*?^\}", SOURCE.read_text(), re.M | re.S
+        )
+        self.assertEqual(len(block), 1)
+        with tempfile.TemporaryDirectory(prefix="dns-child-outcomes-") as tmp:
+            root = Path(tmp)
+            helper = root / "helper.py"
+            for sent, failure, expected in [
+                (False, "exit", 3),
+                (True, "exit", 1),
+                (False, "exit126", 3),
+                (True, "exit126", 1),
+                (False, "exit127", 3),
+                (True, "exit127", 1),
+                (False, "signal", 3),
+                (True, "signal", 1),
+                (True, "timeout", 1),
+            ]:
+                with self.subTest(sent=sent, failure=failure):
+                    body = (
+                        'import os, signal, sys, time\n'
+                        'from pathlib import Path\n'
+                    )
+                    if sent:
+                        body += "Path(sys.argv[-1]).write_text('sent')\n"
+                    body += {
+                        "exit": "sys.exit(9)\n",
+                        "exit126": "sys.exit(126)\n",
+                        "exit127": "sys.exit(127)\n",
+                        "signal": "os.kill(os.getpid(), signal.SIGTERM)\n",
+                        "timeout": "time.sleep(20)\n",
+                    }[failure]
+                    helper.write_text(body)
+                    script = (
+                        block[0] + "\nprobe_dns\nrc=$?\n"
+                        'printf \'rc=%s sent=%s\\n\' "$rc" "$_probe_ran"\n'
+                    )
+                    result = subprocess.run(
+                        ["/bin/bash", "-c", script],
+                        env={
+                            "PATH": "/usr/bin:/bin",
+                            "HOME": tmp,
+                            "TMPDIR": tmp,
+                            "DNSPY": "/usr/bin/python3",
+                            "DNS_HELPER": str(helper),
+                            "DNS_PROBE_ADDR": "127.0.0.1",
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        result.stdout, f"rc={expected} sent={int(sent)}\n"
+                    )
+                    self.assertEqual(
+                        sorted(p.name for p in root.iterdir()), ["helper.py"]
+                    )
+
+
+class SharedParser(unittest.TestCase):
+    def test_shared_parser_returns_answer_metadata_and_header_failures(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "smartdns_exit", ROOT / "router/lib/smartdns_exit.py"
+        )
+        if spec is None or spec.loader is None:
+            self.fail("cannot load DNS helper")
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        question = qname("example.com") + struct.pack(">HH", 1, 1)
+        alias = qname("alias.example")
+        records = (
+            b"\xc0\x0c"
+            + struct.pack(">HHIH", 5, 1, 7, len(alias))
+            + alias
+            + alias
+            + struct.pack(">HHIH", 1, 1, 23, 4)
+            + socket.inet_aton("192.0.2.81")
+        )
+        packet = (
+            struct.pack(">6H", 42, 0x8180, 1, 2, 0, 0) + question + records
+        )
+        self.assertEqual(
+            helper.parse_dns_response(packet, 42, "example.com", "A"),
+            {
+                "ok": True,
+                "rcode": 0,
+                "tc": False,
+                "addresses": ["192.0.2.81"],
+                "cnames": ["alias.example"],
+                "min_ttl": 23,
+                "error": "",
+            },
+        )
+        for flags, count, error, tc, rcode in [
+            (0x8380, 2, "dns_error_or_empty_answer", True, 0),
+            (0x8182, 0, "dns_error_or_empty_answer", False, 2),
+            (0x8183, 0, "dns_error_or_empty_answer", False, 3),
+            (0x8180, 0, "dns_error_or_empty_answer", False, 0),
+        ]:
+            with self.subTest(flags=flags, count=count):
+                response = (
+                    struct.pack(">6H", 42, flags, 1, count, 0, 0)
+                    + question
+                    + records
+                )
+                self.assertEqual(
+                    helper.parse_dns_response(
+                        response, 42, "example.com", "A"
+                    ),
+                    {
+                        "ok": False,
+                        "rcode": rcode,
+                        "tc": tc,
+                        "addresses": [],
+                        "cnames": [],
+                        "min_ttl": None,
+                        "error": error,
+                    },
+                )
+        with ResolverServer(("127.0.0.1", 0), Resolver) as server:
+            server.mode = "aaaa"
+            worker = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.02},
+                daemon=True,
+            )
+            worker.start()
+            try:
+                value = helper.probe_udp(
+                    "127.0.0.1",
+                    server.server_address[1],
+                    "example.com",
+                    "AAAA",
+                    1,
+                )
+                self.assertEqual(
+                    value,
+                    {
+                        "ok": True,
+                        "rcode": 0,
+                        "tc": False,
+                        "addresses": ["2001:db8::80"],
+                        "cnames": [],
+                        "min_ttl": 17,
+                        "error": "",
+                    },
+                )
+                self.assertEqual(
+                    server.seen[-1][12:],
+                    qname("example.com") + struct.pack(">HH", 28, 1),
+                )
+            finally:
+                server.shutdown()
+                worker.join(2)
+
+    def test_shared_parser_retains_watchdog_wire_boundaries(self):
+        import importlib.util
+
+        def load(name, path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            if spec is None or spec.loader is None:
+                raise RuntimeError("cannot load DNS fixture")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        helper = load("smartdns_exit", ROOT / "router/lib/smartdns_exit.py")
+        fixture = load(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        positive = {
+            "literal-owner",
+            "uppercase-owner",
+            "cname",
+            "cname-reversed",
+            "cname-chain",
+            "cname-pointer-chain",
+            "name-255",
+            "answer-count-two-complete",
+            "answer-count-one-complete",
+        }
+        negative = {
+            "unrelated-owner",
+            "root-owner",
+            "mid-label-pointer",
+            "header-pointer",
+            "self-pointer",
+            "reserved-label",
+            "cname-only",
+            "cname-unrelated",
+            "cname-loop",
+            "cname-bad-target",
+            "cname-trailing-data",
+            "cname-conflict",
+            "cname-with-address",
+            "declared-second-short",
+            "short-owner",
+            "short-pointer",
+            "short-record-header",
+            "oversized-label",
+            "name-256",
+            "answer-count-zero",
+            "answer-count-max-short",
+            "answer-count-two-short",
+        }
+        for mode in sorted(positive | negative):
+            with self.subTest(mode=mode):
+                count, records = fixture.answer_records(mode)
+                packet = struct.pack(">6H", 42, 0x8180, 1, count, 0, 0)
+                packet += fixture.QUESTION + records
+                result = helper.parse_dns_response(
+                    packet, 42, "example.com", "A"
+                )
+                self.assertEqual(
+                    result["ok"], mode in positive, (mode, result)
+                )
+
+
+class ControllerSelection(unittest.TestCase):
+    def test_cli_and_controller_share_the_full_session_intent_matrix(self):
+        cli = SOURCE.read_text()
+        daemon = (ROOT / "surflare_watchdog.sh").read_text()
+        mapping = re.findall(
+            r"^dns_mode_for_request\(\) \{\n.*?^\}", cli, re.M | re.S
+        )
+        control = re.findall(
+            r"^_smartdns_exit_mode\(\) \{\n.*?^\}", daemon, re.M | re.S
+        )
+        self.assertEqual(len(mapping), 1)
+        self.assertEqual(len(control), 1)
+        with tempfile.TemporaryDirectory(prefix="dns-mode-matrix-") as tmp:
+            state = Path(tmp) / "request"
+            for session, request, expected in [
+                ("surflare", "on", "zoro"),
+                ("retired", "on", "zoro"),
+                ("surflare", "off", "surflare"),
+                ("surflare", "unset", "surflare"),
+                ("retired", "off", "blocked"),
+                ("retired", "unset", "blocked"),
+                ("unknown", "on", None),
+                ("retired", "bogus", None),
+            ]:
+                with self.subTest(session=session, request=request):
+                    state.unlink(missing_ok=True)
+                    if request != "unset":
+                        state.write_text(request + "\n")
+                    before = state.read_bytes() if state.exists() else None
+                    script = (
+                        mapping[0]
+                        + "\n"
+                        + control[0]
+                        + (
+                            "\nsession_mode() { printf '%s\\n"
+                            '\' "$SESSION_MODE"; }\n'
+                        )
+                        + 'dns_mode_for_request "$REQUEST"\ncli=$?\n'
+                        + "_smartdns_exit_mode\ncontroller=$?\n"
+                        + 'printf \'rc=%s:%s\\n\' "$cli" "$controller"\n'
+                    )
+                    result = subprocess.run(
+                        ["/bin/bash", "-c", script],
+                        env={
+                            "PATH": "/usr/bin:/bin",
+                            "HOME": tmp,
+                            "ZORO_STATE_FILE": str(state),
+                            "SESSION_MODE": session,
+                            "REQUEST": request,
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        result.stdout,
+                        f"{expected}\n{expected}\nrc=0:0\n"
+                        if expected
+                        else "rc=3:3\n",
+                    )
+                    self.assertEqual(
+                        state.read_bytes() if state.exists() else None, before
+                    )
+
+    def test_managed_probes_measure_domestic_and_blocked_foreign_answers(self):
+        daemon = (ROOT / "surflare_watchdog.sh").read_text()
+        definitions = []
+        for name in ("_smartdns_probe", "_smartdns_probe_with_fallback"):
+            matches = re.findall(
+                r"^" + name + r"\(\) \{\n.*?^\}", daemon, re.M | re.S
+            )
+            self.assertEqual(len(matches), 1)
+            definitions.append(matches[0])
+        with ResolverServer(("127.0.0.1", 0), Resolver) as server:
+            worker = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.02},
+                daemon=True,
+            )
+            worker.start()
+            try:
+                for target, answer, health, expected, fallback in [
+                    ("blocked", "servfail", "OK", 0, 0),
+                    ("blocked", "refused", "OK", 0, 0),
+                    ("blocked", "positive", "OK", 2, 0),
+                    ("blocked", "nxdomain", "OK", 2, 0),
+                    ("blocked", "silent", "OK", 1, 0),
+                    ("zoro", "positive", "OK", 0, 0),
+                    ("zoro", "servfail", "OK", 2, 0),
+                    ("zoro", "servfail", "PROXY_BROKEN", 0, 1),
+                ]:
+                    with self.subTest(
+                        target=target, answer=answer, health=health
+                    ):
+                        domestic = qname("domestic.fixture") + b"\0\x01\0\x01"
+                        foreign = qname("foreign.fixture") + b"\0\x01\0\x01"
+                        server.modes_by_question = {
+                            domestic: "positive",
+                            foreign: answer,
+                        }
+                        before = len(server.seen)
+                        script = (
+                            "\n".join(definitions)
+                            + (
+                                '\nlog() { :; }\n'
+                                '_smartdns_probe_with_fallback "$HEALTH"\n'
+                            )
+                            + (
+                                "rc=$?\nprintf 'rc=%s fallback=%s\\n"
+                                '\' "$rc" "$_SMARTDNS_USED_DOMESTIC_FB"\n'
+                            )
+                        )
+                        result = subprocess.run(
+                            ["/bin/bash", "-c", script],
+                            env={
+                                "PATH": "/usr/bin:/bin",
+                                "HOME": "/tmp",
+                                "_SMARTDNS_MANAGED": "1",
+                                "_SMARTDNS_TARGET_MODE": target,
+                                "_SMARTDNS_TRANSACTION_DEADLINE": "30",
+                                "SMARTDNS_PORT": str(server.server_address[1]),
+                                "SMARTDNS_DOMESTIC_PROBE_DOMAIN": (
+                                    'domestic.fixture'
+                                ),
+                                "SMARTDNS_FOREIGN_PROBE_DOMAIN": (
+                                    'foreign.fixture'
+                                ),
+                                "SMARTDNS_EXIT_HELPER": str(
+                                    ROOT / "router/lib/smartdns_exit.py"
+                                ),
+                                "HEALTH": health,
+                            },
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(
+                            result.stdout,
+                            f"rc={expected} fallback={fallback}\n",
+                        )
+                        self.assertEqual(
+                            [q[12:] for q in server.seen[before:]],
+                            [domestic, foreign],
+                        )
+            finally:
+                server.shutdown()
+                worker.join(2)
+
+    def test_both_zoro_verdict_consumers_hand_dns_back_without_paging(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load recovery fixture")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        source = (ROOT / "surflare_watchdog.sh").read_text()
+        body = module.function(source, "_zoro_mode_loss_alert")
+        with tempfile.TemporaryDirectory(prefix="sdns-handoff-") as tmp:
+            td = Path(tmp)
+            tool = td / "zoro"
+            tool.write_text((
+                '#!/bin/bash\ncase "$1" in\nstatus) printf \'mode=lost\\n'
+                'dns=missing\\nroute=ok\\norder=missing\\n'
+                "xray_listening=yes\\n'; exit 1 ;;\nensure)\n"
+                '    if [ "$HANDOFF" = repair ]; then\n'
+                "        printf 'health=deferred\\nreason=xray\\n'; exit 4\n"
+                "    fi ;;\nesac\nprintf 'health=deferred\\nreason=dns\\n'\n"
+                'exit 4\n'
+            ))
+            tool.chmod(0o755)
+            for handoff in ("ensure", "repair"):
+                with self.subTest(handoff=handoff):
+                    case = td / handoff
+                    case.mkdir()
+                    (case / "state").write_text("on\n")
+                    (case / "zoro_busy.count").write_text("lock 19\n")
+                    script = (
+                        body
+                        + """
+log() { printf '%s\\n' "$*"; }
+_deliver_alert() { printf 'UNEXPECTED-PAGE\\n'; }
+_zoro_mode_loss_alert
+wait
+"""
+                    )
+                    result = subprocess.run(
+                        ["/bin/bash", "-c", script],
+                        env={
+                            "PATH": "/usr/bin:/bin",
+                            "HOME": tmp,
+                            "ZORO_STATE_FILE": str(case / "state"),
+                            "ZORO_ALERT_STAMP_DIR": str(case),
+                            "ZORO_EXIT_BIN": str(tool),
+                            "HANDOFF": handoff,
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("DNS handoff", result.stdout)
+                    self.assertNotIn("UNEXPECTED-PAGE", result.stdout)
+                    self.assertFalse(
+                        (case / "zoro_mode_restore.stamp").exists()
+                    )
+                    self.assertFalse((case / "zoro_busy.count").exists())
+
+    def test_pending_activation_uses_recovery_budget_and_separate_refusal_page(
+        self,
+    ):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load recovery fixture")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = module.SmartDNSRecoveryTests()
+        with tempfile.TemporaryDirectory(
+            prefix="sdns-budget-selection-"
+        ) as tmp:
+            td = Path(tmp)
+            ca = td / "ca.pem"
+            ca.write_bytes(TEST_CA)
+            prelude = fixture.harness_prelude(td, 6053)
+            conf = td / "etc_smartdns"
+            (conf / "custom.conf").write_text(
+                f"conf-file {conf}/selected-exit.conf\n"
+            )
+            events = td / "events"
+            script = (
+                prelude
+                + (
+                    '\nSESSION_MODE=surflare\nZORO_STATE_FILE='
+                    f"{shlex.quote(str(td / 'request'))}"
+                    '\nSURFLARE_NFT_LOCK='
+                    f"{shlex.quote(str(td / 'switch.lock'))}"
+                    '\nSMARTDNS_CA_FILE='
+                    f'{shlex.quote(str(ca))}'
+                    '\n_smartdns_live_identities() { echo 200:77; }\n'
+                    '_smartdns_probe() { return 0; }\n'
+                    '_smartdns_probe_with_fallback() { '
+                    '_SMARTDNS_USED_DOMESTIC_FB=0; return 0; }\n'
+                    "_smartdns_bounce_and_flush() {\n    printf 'bounce\\n' >>"
+                    f'{shlex.quote(str(events))}'
+                    '\n    _SMARTDNS_LAST_POST_IDS=200:77\n'
+                    '    _SMARTDNS_LAST_POST_RC=2\n    return 1\n}\n'
+                    'printf \'on\\n\' >"$ZORO_STATE_FILE"\n'
+                    '# Invalid configuration refuses without consuming any '
+                    "attempt.\nprintf 'server 8.8.8.8\\n"
+                    '\' >>"$SMARTDNS_CONF_DIR/custom.conf"\n'
+                    'rc=0; _manage_smartdns OK || rc=$?\n'
+                    "printf 'refused=%s attempts=%s\\n"
+                    '\' "$rc" "$_smartdns_episode_attempts"\n'
+                    'sed -i \'$d\' "$SMARTDNS_CONF_DIR/custom.conf"\n'
+                    'for i in 1 2 3 4; do _manage_smartdns OK || true; done\n'
+                    "wait\nprintf 'attempts=%s exhausted=%s\\n"
+                    '\' "$_smartdns_episode_attempts" '
+                    '"$_smartdns_budget_exhausted"\n'
+                )
+            )
+            result = fixture.run_shell(script)
+            self.assertEqual(
+                result.returncode, 0, result.stdout + result.stderr
+            )
+            self.assertIn("refused=3 attempts=0", result.stdout)
+            self.assertIn("attempts=3 exhausted=1", result.stdout)
+            self.assertEqual(events.read_text().splitlines(), ["bounce"] * 3)
+            self.assertEqual(
+                result.stdout.count(
+                    "alert:SmartDNS configuration/activation refused"
+                ),
+                1,
+            )
+            self.assertEqual(
+                result.stdout.count(
+                    "alert:SmartDNS recovery budget exhausted"
+                ),
+                1,
+            )
+            self.assertFalse((td / "state/activation.json").exists())
+
+    def test_stable_preflight_refusal_does_not_become_pending_activation(
+        self,
+    ):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load recovery fixture")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = module.SmartDNSRecoveryTests()
+        for cause in (
+            "uci_disabled", "invalid_uci_port", "missing_rendered_bind"
+        ):
+            with self.subTest(cause=cause):
+                with tempfile.TemporaryDirectory(
+                    prefix="sdns-refused-"
+                ) as tmp:
+                    td = Path(tmp)
+                    prelude = fixture.harness_prelude(td, 6053)
+                    conf = td / "etc_smartdns"
+                    (conf / "custom.conf").write_text(
+                        f"conf-file {conf}/selected-exit.conf\n"
+                    )
+                    ca = td / "ca.pem"
+                    ca.write_bytes(TEST_CA)
+                    state = td / "state"
+                    state.mkdir()
+                    receipt = state / "activation.json"
+                    receipt.write_text("preserve-before-refusal\n")
+                    (td / "request").write_text("on\n")
+                    setup = prelude + f"""
+SESSION_MODE=surflare
+ZORO_STATE_FILE={shlex.quote(str(td / "request"))}
+SURFLARE_NFT_LOCK={shlex.quote(str(td / "switch.lock"))}
+SMARTDNS_CA_FILE={shlex.quote(str(ca))}
+_smartdns_exit_ctl prepare zoro || exit 90
+"""
+                    seeded = fixture.run_shell(setup)
+                    self.assertEqual(seeded.returncode, 0, seeded.stderr)
+                    if cause == "missing_rendered_bind":
+                        (td / "var_smartdns.conf").write_text(
+                            f"conf-file {conf}/custom.conf\n"
+                        )
+                    else:
+                        value = (
+                            "enabled '0'"
+                            if cause == "uci_disabled"
+                            else "port '0'"
+                        )
+                        (td / "etc_config_smartdns").write_text(
+                            f"config smartdns\n option {value}\n"
+                        )
+                    protected = {
+                        p: p.read_bytes()
+                        for p in (
+                            receipt,
+                            conf / "selected-exit.conf",
+                            td / "etc_config_smartdns",
+                            td / "var_smartdns.conf",
+                        )
+                    }
+                    events = td / "events"
+                    script = setup.rsplit("_smartdns_exit_ctl prepare", 1)[0]
+                    script += (
+                        '\n_smartdns_live_identities() { echo 200:77; }\n'
+                        '_smartdns_probe() { return 0; }\n'
+                        '_smartdns_probe_with_fallback() { return 0; }\n'
+                        '_smartdns_bounce_and_flush() { echo bounce >>'
+                        f'{shlex.quote(str(events))}'
+                        '; }\n_smartdns_misses=1\n'
+                        '_smartdns_episode_attempts=1\n'
+                        '_SMARTDNS_RECOVERY_TIMES=10000\nfor i in 1 2; do\n   '
+                        ' rc=0; _manage_smartdns OK || rc=$?\n    printf '
+                        '\'rc=%s misses=%s attempts=%s times=%s\\n\' "$rc"    '
+                        '     "$_smartdns_misses" '
+                        '"$_smartdns_episode_attempts" '
+                        '"$_SMARTDNS_RECOVERY_TIMES"\ndone\nwait\n'
+                    )
+                    result = fixture.run_shell(script)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        result.stdout.count(
+                            "rc=3 misses=1 attempts=1 times=10000"
+                        ),
+                        2,
+                        result.stdout,
+                    )
+                    self.assertIn(cause, result.stdout)
+                    self.assertEqual(
+                        result.stdout.count(
+                            "alert:SmartDNS configuration/activation refused"
+                        ),
+                        1,
+                        result.stdout,
+                    )
+                    self.assertNotIn(
+                        "recovery budget exhausted", result.stdout
+                    )
+                    self.assertFalse(events.exists())
+                    self.assertEqual(
+                        {p: p.read_bytes() for p in protected}, protected
+                    )
+
+    def test_healthy_again_dnsmasq_restart_keeps_the_managed_ten_second_cap(
+        self,
+    ):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load recovery fixture")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = module.SmartDNSRecoveryTests()
+        for supplied, expected in (("999", "10"), ("0", "10"), ("7", "7")):
+            with self.subTest(supplied=supplied):
+                with tempfile.TemporaryDirectory(
+                    prefix="sdns-flush-cap-"
+                ) as tmp:
+                    td = Path(tmp)
+                    prelude = fixture.harness_prelude(td, 6053)
+                    init = td / "init_dnsmasq.sh"
+                    init.write_text("#!/bin/sh\nexit 0\n")
+                    init.chmod(0o755)
+                    events = td / "events"
+                    result = fixture.run_shell(prelude + f"""
+_SMARTDNS_MANAGED=1
+_SMARTDNS_TARGET_MODE=zoro
+_SMARTDNS_ACTIVATION_PENDING=0
+_SMARTDNS_TRANSACTION_DEADLINE=$((SECONDS + 150))
+DNSMASQ_INIT_TIMEOUT={supplied}
+_smartdns_episode_attempts=1
+_smartdns_live_identities() {{ echo 200:77; }}
+_smartdns_probe() {{ return 0; }}
+_smartdns_probe_with_fallback() {{ return 0; }}
+_smartdns_config_ctl() {{ return 0; }}
+timeout() {{ printf '%s\\n' "$*" >>{shlex.quote(str(events))}; return 0; }}
+_manage_smartdns_body OK
+""")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        events.read_text().splitlines(),
+                        [f"-k 1 {expected} {init} restart"],
+                    )
+
+    def test_managed_recovery_records_activation_only_after_real_lifecycle(
+        self,
+    ):
+        import importlib.util
+        import os
+
+        spec = importlib.util.spec_from_file_location(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load recovery fixture")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = module.SmartDNSRecoveryTests()
+        with tempfile.TemporaryDirectory(
+            prefix="sdns-managed-lifecycle-"
+        ) as tmp:
+            td = Path(tmp)
+            ca = td / "ca.pem"
+            ca.write_bytes(TEST_CA)
+            server = module.DNSServer([], default_mode="ok")
+            worker = threading.Thread(
+                target=server.serve_forever, args=(0.02,), daemon=True
+            )
+            worker.start()
+            try:
+                prelude = fixture.harness_prelude(td, server.server_address[1])
+                conf = td / "etc_smartdns"
+                (conf / "custom.conf").write_text(
+                    f"conf-file {conf}/selected-exit.conf\nserve-expired no\n"
+                )
+                rendered = td / "var_smartdns.conf"
+                argv = ["/usr/sbin/smartdns", "-f", "-c", str(rendered)]
+                module.make_fake_proc_entry(
+                    td / "proc", 200, argv, starttime=77
+                )
+                module.make_fake_proc_entry(
+                    td / "next", 201, argv, starttime=88
+                )
+                events = td / "events"
+                for name in ("smartdns", "dnsmasq"):
+                    init = td / f"init_{name}.sh"
+                    script = (
+                        (
+                            '#!/bin/bash\nprintf "'
+                            f'{name}'
+                            ':%s\\n" "$1" >>"'
+                            f'{events}'
+                            '"\nfor fd in 8 9 200; do\n'
+                            '  [ ! -e "/proc/$$/fd/$fd" ] || echo "LEAK:$fd" '
+                            '>>"'
+                            f'{events}'
+                            '"\ndone\n'
+                        )
+                    )
+                    if name == "smartdns":
+                        script += (
+                            (
+                                'if [ "$1" = stop ]; then rmdir "'
+                                f'{td}'
+                                '/proc/200" 2>/dev/null || rm "'
+                                f'{td}'
+                                '/proc/200/stat" "'
+                                f'{td}'
+                                '/proc/200/cmdline"; rmdir "'
+                                f'{td}'
+                                '/proc/200" 2>/dev/null || true; fi\n'
+                                'if [ "$1" = start ]; then cp -r "'
+                                f'{td}'
+                                '/next/201" "'
+                                f'{td}'
+                                '/proc/"; touch "'
+                                f'{rendered}'
+                                '"; fi\n'
+                            )
+                        )
+                    init.write_text(script + "exit 0\n")
+                    init.chmod(0o755)
+                os.utime(rendered, None)
+                script = (
+                    prelude
+                    + f"""
+SESSION_MODE=surflare
+ZORO_STATE_FILE={shlex.quote(str(td / "request"))}
+SURFLARE_NFT_LOCK={shlex.quote(str(td / "switch.lock"))}
+SMARTDNS_CA_FILE={shlex.quote(str(ca))}
+SMARTDNS_DOMESTIC_PROBE_DOMAIN=example.com
+SMARTDNS_FOREIGN_PROBE_DOMAIN=example.com
+_ensure_smartdns_loader_fix() {{ :; }}
+printf 'on\\n' >"$ZORO_STATE_FILE"
+rc=0; _manage_smartdns OK || rc=$?
+printf 'first=%s attempts=%s\\n' "$rc" "$_smartdns_episode_attempts"
+_smartdns_exit_ctl check zoro || exit 91
+rc=0; _manage_smartdns OK || rc=$?
+printf 'second=%s attempts=%s\\n' "$rc" "$_smartdns_episode_attempts"
+flock -n "$SURFLARE_NFT_LOCK" true || exit 92
+"""
+                )
+                result = fixture.run_shell(script)
+                self.assertEqual(
+                    result.returncode, 0, result.stdout + result.stderr
+                )
+                self.assertIn("first=0 attempts=0", result.stdout)
+                self.assertIn("second=0 attempts=0", result.stdout)
+                self.assertEqual(
+                    events.read_text().splitlines(),
+                    ["smartdns:stop", "smartdns:start", "dnsmasq:restart"],
+                )
+                import json
+
+                receipt = json.loads(
+                    (td / "state/activation.json").read_text()
+                )
+                self.assertEqual(receipt["processes"], "201:88")
+                self.assertEqual(receipt["mode"], "zoro")
+            finally:
+                server.shutdown()
+                worker.join(2)
+                server.server_close()
+
+    def test_failed_start_cannot_certify_activation_with_new_process(
+        self,
+    ):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load recovery fixture")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = module.SmartDNSRecoveryTests()
+        for entry in ("_manage_smartdns OK", "_smartdns_switch_exit zoro"):
+            with self.subTest(entry=entry):
+                with tempfile.TemporaryDirectory(
+                    prefix="sdns-start-result-"
+                ) as tmp:
+                    td = Path(tmp)
+                    server = module.DNSServer([], default_mode="ok")
+                    worker = threading.Thread(
+                        target=server.serve_forever, args=(0.02,), daemon=True
+                    )
+                    worker.start()
+                    try:
+                        prelude = fixture.harness_prelude(
+                            td, server.server_address[1]
+                        )
+                        conf = td / "etc_smartdns"
+                        (conf / "custom.conf").write_text(
+                            f"conf-file {conf}/selected-exit.conf\n"
+                        )
+                        ca = td / "ca.pem"
+                        ca.write_bytes(TEST_CA)
+                        rendered = td / "var_smartdns.conf"
+                        argv = [
+                            "/usr/sbin/smartdns", "-f", "-c", str(rendered)
+                        ]
+                        module.make_fake_proc_entry(
+                            td / "proc", 200, argv, starttime=77
+                        )
+                        module.make_fake_proc_entry(
+                            td / "next", 201, argv, starttime=88
+                        )
+                        events = td / "events"
+                        init = td / "init_smartdns.sh"
+                        init.write_text((
+                            '#!/bin/sh\nprintf \'smartdns:%s\\n\' "$1" >>'
+                            f'{shlex.quote(str(events))}'
+                            '\nif [ "$1" = stop ]; then\n    rm '
+                            f"{shlex.quote(str(td / 'proc/200/stat'))}"
+                            ' '
+                            f"{shlex.quote(str(td / 'proc/200/cmdline'))}"
+                            '\n    rmdir '
+                            f"{shlex.quote(str(td / 'proc/200'))}"
+                            '\nfi\nif [ "$1" = start ]; then\n    cp -r '
+                            f"{shlex.quote(str(td / 'next/201'))}"
+                            ' '
+                            f"{shlex.quote(str(td / 'proc'))}"
+                            '\n    touch '
+                            f'{shlex.quote(str(rendered))}'
+                            '\n    exit 9\nfi\nexit 0\n'
+                        ))
+                        init.chmod(0o755)
+                        dnsmasq = td / "init_dnsmasq.sh"
+                        dnsmasq.write_text(
+                            "#!/bin/sh\nprintf 'dnsmasq:%s\\n' \"$1\" >>"
+                            + shlex.quote(str(events)) + "\n"
+                        )
+                        dnsmasq.chmod(0o755)
+                        (td / "request").write_text("on\n")
+                        script = prelude + f"""
+SESSION_MODE=surflare
+ZORO_STATE_FILE={shlex.quote(str(td / "request"))}
+SURFLARE_NFT_LOCK={shlex.quote(str(td / "switch.lock"))}
+SMARTDNS_CA_FILE={shlex.quote(str(ca))}
+SMARTDNS_DOMESTIC_PROBE_DOMAIN=example.com
+SMARTDNS_FOREIGN_PROBE_DOMAIN=example.com
+_ensure_smartdns_loader_fix() {{ :; }}
+rc=0; {entry} || rc=$?
+printf 'activation=%s\\n' "$rc"
+"""
+                        result = fixture.run_shell(script)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("activation=1", result.stdout)
+                        self.assertFalse(
+                            (td / "state/activation.json").exists()
+                        )
+                        self.assertEqual(
+                            events.read_text().splitlines(),
+                            ["smartdns:stop", "smartdns:start"],
+                        )
+                        self.assertTrue((td / "proc/201/stat").is_file())
+                    finally:
+                        server.shutdown()
+                        worker.join(2)
+                        server.server_close()
+
+    def test_failed_stop_uses_verified_termination_before_start(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load recovery fixture")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = module.SmartDNSRecoveryTests()
+        for still_alive in (False, True):
+            with self.subTest(still_alive=still_alive):
+                with tempfile.TemporaryDirectory(
+                    prefix="sdns-stop-result-"
+                ) as tmp:
+                    td = Path(tmp)
+                    prelude = fixture.harness_prelude(td, 6053)
+                    init = td / "init_smartdns.sh"
+                    events = td / "events"
+                    init.write_text(
+                        "#!/bin/sh\nprintf '%s\\n' \"$1\" >>"
+                        + shlex.quote(str(events))
+                        + '\n[ "$1" != stop ] || exit 9\nexit 0\n'
+                    )
+                    init.chmod(0o755)
+                    dnsmasq = td / "init_dnsmasq.sh"
+                    dnsmasq.write_text("#!/bin/sh\nexit 0\n")
+                    dnsmasq.chmod(0o755)
+                    script = prelude + """
+_SMARTDNS_MANAGED=1
+_SMARTDNS_TARGET_MODE=zoro
+_SMARTDNS_TRANSACTION_DEADLINE=$((SECONDS + 150))
+_smartdns_exit_ctl() { return 0; }
+_smartdns_live_identities() { echo 200:77; }
+_smartdns_probe_with_fallback() { return 0; }
+_ensure_smartdns_loader_fix() { :; }
+kill() { :; }
+sleep() { :; }
+"""
+                    script += (
+                        "_smartdns_pid_still_matches() { return "
+                        + ("0" if still_alive else "1") + "; }\n"
+                    )
+                    script += """
+rc=0; _smartdns_bounce_and_flush OK || rc=$?
+printf 'bounce=%s\\n' "$rc"
+"""
+                    result = fixture.run_shell(script)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    expected = "bounce=1" if still_alive else "bounce=0"
+                    self.assertIn(expected, result.stdout)
+                    self.assertEqual(
+                        events.read_text().splitlines(),
+                        ["stop"] if still_alive else ["stop", "start"],
+                    )
+
+    def test_managed_lock_and_expired_deadline_do_not_start_operations(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load recovery fixture")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = module.SmartDNSRecoveryTests()
+        with tempfile.TemporaryDirectory(prefix="sdns-deadline-") as tmp:
+            td = Path(tmp)
+            prelude = fixture.harness_prelude(td, 6053)
+            (td / "etc_smartdns/custom.conf").write_text(
+                f"conf-file {td}/etc_smartdns/selected-exit.conf\n"
+            )
+            events = td / "events"
+            script = (
+                prelude
+                + (
+                    '\nSESSION_MODE=surflare\nSURFLARE_NFT_LOCK='
+                    f"{shlex.quote(str(td / 'switch.lock'))}"
+                    '\nexec 9>>"$SURFLARE_NFT_LOCK"\nflock -n 9 || exit 90\n'
+                    'rc=0; _manage_smartdns OK || rc=$?\n'
+                    "printf 'busy=%s attempts=%s\\n"
+                    '\' "$rc" "$_smartdns_episode_attempts"\nexec 9>&-\n'
+                    '_SMARTDNS_MANAGED=1\n'
+                    '_SMARTDNS_TRANSACTION_DEADLINE=$((SECONDS - 1))\n'
+                    "rc=0; _smartdns_bounded_command 999 /bin/sh -c 'printf "
+                    '"called\\n" >>"$1"\' _ '
+                    f'{shlex.quote(str(events))}'
+                    ' || rc=$?\nprintf \'expired=%s\\n\' "$rc"\n'
+                )
+            )
+            result = fixture.run_shell(script)
+            self.assertEqual(
+                result.returncode, 0, result.stdout + result.stderr
+            )
+            self.assertIn("busy=4 attempts=0", result.stdout)
+            self.assertIn("expired=1", result.stdout)
+            self.assertFalse(events.exists())
+            self.assertFalse((td / "state/activation.json").exists())
+
+    def test_unmanaged_controller_and_pending_activation_have_no_restart(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load controller fixture")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = module.SmartDNSRecoveryTests()
+        source = (ROOT / "surflare_watchdog.sh").read_text()
+        names = (
+            "_smartdns_exit_ctl",
+            "_smartdns_ensure_exit",
+            "_smartdns_exit_mode",
+        )
+        for name in names:
+            if not re.search(r"^" + name + r"\(\)", source, re.M):
+                self.fail("controller selection interface missing: " + name)
+        definitions = "\n".join(
+            module.function(source, name) for name in names
+        )
+        with tempfile.TemporaryDirectory(
+            prefix="sdns-controller-selection-"
+        ) as tmp:
+            td = Path(tmp)
+            prelude = fixture.harness_prelude(td, 6053)
+            state = td / "request"
+            state.write_text("on\n")
+            script = (
+                prelude
+                + "\n"
+                + definitions
+                + f"\nZORO_STATE_FILE={shlex.quote(str(state))}\n"
+                + "SESSION_MODE=surflare\n_smartdns_exit_mode\n"
+                + "_smartdns_ensure_exit zoro\n"
+            )
+            result = fixture.run_shell(script)
+            self.assertEqual(
+                result.returncode, 0, result.stdout + result.stderr
+            )
+            self.assertIn("zoro\n", result.stdout)
+            self.assertFalse((td / "init_smartdns.sh").exists())
+            conf = td / "etc_smartdns"
+            (conf / "custom.conf").write_text(
+                f"conf-file {conf}/selected-exit.conf\n"
+            )
+            ca = td / "ca.pem"
+            ca.write_bytes(TEST_CA)
+            pending = fixture.run_shell(
+                definitions
+                + "\n"
+                + module.function(source, "_smartdns_config_ctl")
+                + "\n_smartdns_ensure_exit zoro\n",
+                env={
+                    "SMARTDNS_CONF_DIR": str(conf),
+                    "SMARTDNS_STATE_DIR": str(td / "state"),
+                    "SMARTDNS_RENDERED_CONF": str(td / "var_smartdns.conf"),
+                    "SMARTDNS_UCI_CONF": str(td / "etc_config_smartdns"),
+                    "SMARTDNS_CA_FILE": str(ca),
+                },
+            )
+            self.assertEqual(
+                pending.returncode, 4, pending.stdout + pending.stderr
+            )
+            self.assertFalse((td / "state/activation.json").exists())
+
+
+class ConfigurationRecovery(unittest.TestCase):
+    def test_restore_does_not_enroll_near_names_or_parse_unowned_syntax(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load recovery fixture")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = module.SmartDNSRecoveryTests()
+        for shape in ("near-name", "unowned-quote"):
+            with self.subTest(shape=shape):
+                with tempfile.TemporaryDirectory(
+                    prefix="sdns-restore-unowned-"
+                ) as tmp:
+                    td = Path(tmp)
+                    prelude = fixture.harness_prelude(td, 6053)
+                    conf = td / "etc_smartdns"
+                    custom = conf / "custom.conf"
+                    if shape == "near-name":
+                        custom.write_text(
+                            f"conf-file {conf}/other-selected-exit.conf\n"
+                        )
+                        (conf / "other-selected-exit.conf").write_text(
+                            "server 223.5.5.5\n"
+                        )
+                    else:
+                        custom.write_text("unowned-rule 'native-syntax\n")
+                    original = custom.read_bytes()
+                    import os
+
+                    rendered = td / "var_smartdns.conf"
+                    latest = max(p.stat().st_mtime_ns for p in conf.iterdir())
+                    os.utime(rendered, ns=(latest + 1000000, latest + 1000000))
+                    snapshot = fixture.run_shell(
+                        prelude
+                        + '\n_smartdns_config_ctl snapshot "200:77" 10000\n'
+                    )
+                    self.assertEqual(snapshot.returncode, 0, snapshot.stdout)
+                    custom.write_bytes(original + b"# later edit\n")
+                    restored = fixture.run_shell(
+                        prelude.split("CLOCK=", 1)[0]
+                        + module.function(
+                            (ROOT / "surflare_watchdog.sh").read_text(),
+                            "_smartdns_config_ctl",
+                        )
+                        + "\n_smartdns_config_ctl restore\n",
+                        env={
+                            "SMARTDNS_STATE_DIR": str(td / "state"),
+                            "SMARTDNS_UCI_CONF": str(
+                                td / "etc_config_smartdns"
+                            ),
+                            "SMARTDNS_CONF_DIR": str(conf),
+                            "SMARTDNS_RENDERED_CONF": str(rendered),
+                        },
+                    )
+                    self.assertEqual(
+                        restored.returncode, 0,
+                        restored.stdout + restored.stderr
+                    )
+                    self.assertEqual(custom.read_bytes(), original)
+                    self.assertFalse((conf / "selected-exit.conf").exists())
+
+    def test_restore_cannot_overwrite_derived_outlet_or_remove_enrollment(
+        self,
+    ):
+        import importlib.util
+        import os
+
+        spec = importlib.util.spec_from_file_location(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load recovery fixture")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = module.SmartDNSRecoveryTests()
+        with tempfile.TemporaryDirectory(
+            prefix="sdns-restore-selection-"
+        ) as td_name:
+            td = Path(td_name)
+            prelude = fixture.harness_prelude(td, 6053)
+            conf = td / "etc_smartdns"
+            custom = conf / "custom.conf"
+            rendered = td / "var_smartdns.conf"
+            # A valid pre-enrollment snapshot must be refused after enrollment.
+            result = fixture.run_shell(
+                prelude + '\n_smartdns_config_ctl snapshot "200:77" 10000\n'
+            )
+            self.assertEqual(
+                result.returncode, 0, result.stdout + result.stderr
+            )
+            custom.write_text(
+                "serve-expired no\n" + f"conf-file {conf}/selected-exit.conf\n"
+            )
+            selected = conf / "selected-exit.conf"
+            selected.write_text("selected-zoro\n")
+            receipt = td / "state/activation.json"
+            receipt.write_text("preserve-receipt\n")
+            originals = {
+                p: p.read_bytes()
+                for p in (custom, selected, receipt, rendered)
+            }
+            ctl = module.function(
+                (ROOT / "surflare_watchdog.sh").read_text(),
+                "_smartdns_config_ctl",
+            )
+            env = {
+                "SMARTDNS_STATE_DIR": str(td / "state"),
+                "SMARTDNS_UCI_CONF": str(td / "etc_config_smartdns"),
+                "SMARTDNS_CONF_DIR": str(conf),
+                "SMARTDNS_RENDERED_CONF": str(rendered),
+            }
+            rejected = fixture.run_shell(
+                ctl + "\n_smartdns_config_ctl restore\n", env=env
+            )
+            self.assertEqual(
+                rejected.returncode, 5, rejected.stdout + rejected.stderr
+            )
+            self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+            # Compatible snapshots exclude derived data from both restores.
+            os.utime(rendered, ns=(custom.stat().st_mtime_ns + 1000000,) * 2)
+            self.assertEqual(
+                fixture.run_shell(
+                    ctl + '\n_smartdns_config_ctl snapshot "201:88" 10001\n',
+                    env=env,
+                ).returncode,
+                0,
+            )
+            custom.write_text(custom.read_text() + "# later edit\n")
+            selected.write_text("selected-surflare\n")
+            restored = fixture.run_shell(
+                ctl + "\n_smartdns_config_ctl restore\n", env=env
+            )
+            self.assertEqual(
+                restored.returncode, 0, restored.stdout + restored.stderr
+            )
+            self.assertTrue(
+                selected.is_file(), "restore deleted the selected outlet"
+            )
+            self.assertEqual(selected.read_text(), "selected-surflare\n")
+            self.assertFalse(receipt.exists())
+            import tarfile
+
+            with tarfile.open(td / "state/last-good.tar.gz") as archive:
+                self.assertNotIn("conf/selected-exit.conf", archive.getnames())
+
+    def test_legacy_archive_validates_then_ignores_the_derived_member(self):
+        import hashlib
+        import importlib.util
+        import io
+        import json
+        import os
+        import tarfile
+
+        spec = importlib.util.spec_from_file_location(
+            "recovery_fixture", ROOT / "tests/test_smartdns_recovery.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load recovery fixture")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = module.SmartDNSRecoveryTests()
+        with tempfile.TemporaryDirectory(
+            prefix="sdns-legacy-selection-"
+        ) as tmp:
+            td = Path(tmp)
+            prelude = fixture.harness_prelude(td, 6053)
+            conf = td / "etc_smartdns"
+            custom = conf / "custom.conf"
+            custom.write_text(f"conf-file {conf}/selected-exit.conf\n")
+            selected = conf / "selected-exit.conf"
+            selected.write_text("current-outlet\n")
+            rendered = td / "var_smartdns.conf"
+            stamp = custom.stat().st_mtime_ns + 1000000
+            os.utime(rendered, ns=(stamp, stamp))
+            saved = fixture.run_shell(
+                prelude + '\n_smartdns_config_ctl snapshot "200:77" 10000\n'
+            )
+            self.assertEqual(saved.returncode, 0, saved.stdout + saved.stderr)
+            archive_path = td / "state/last-good.tar.gz"
+            meta_path = td / "state/last-good.json"
+            with tarfile.open(archive_path) as archive:
+                payloads = {}
+                for member in archive.getmembers():
+                    stream = archive.extractfile(member)
+                    if stream is None:
+                        self.fail("archive member has no readable payload")
+                    payloads[member.name] = stream.read()
+            meta = json.loads(meta_path.read_bytes())
+            derived = "conf/selected-exit.conf"
+            payloads[derived] = b"archived-unselected-outlet\n"
+            meta["files"][derived] = {
+                "sha256": hashlib.sha256(payloads[derived]).hexdigest(),
+                "mode": 0o644,
+                "size": len(payloads[derived]),
+            }
+            buffer = io.BytesIO()
+            digest = hashlib.sha256()
+            with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+                for name, data in sorted(payloads.items()):
+                    mode = meta["files"][name]["mode"]
+                    member = tarfile.TarInfo(name)
+                    member.size, member.mode = len(data), mode
+                    archive.addfile(member, io.BytesIO(data))
+                    digest.update(f"{name}\0{len(data)}\0{mode}\0".encode())
+                    digest.update(data)
+            archive_path.write_bytes(buffer.getvalue())
+            meta["tar_sha256"] = hashlib.sha256(buffer.getvalue()).hexdigest()
+            meta["digest"] = digest.hexdigest()
+            meta_path.write_text(json.dumps(meta))
+            receipt = td / "state/activation.json"
+            receipt.write_text("keep-until-actual-restore\n")
+            ctl = module.function(
+                (ROOT / "surflare_watchdog.sh").read_text(),
+                "_smartdns_config_ctl",
+            )
+            env = {
+                "SMARTDNS_STATE_DIR": str(td / "state"),
+                "SMARTDNS_UCI_CONF": str(td / "etc_config_smartdns"),
+                "SMARTDNS_CONF_DIR": str(conf),
+                "SMARTDNS_RENDERED_CONF": str(rendered),
+            }
+            same = fixture.run_shell(
+                ctl + "\n_smartdns_config_ctl restore\n", env=env
+            )
+            self.assertEqual(same.returncode, 3, same.stdout + same.stderr)
+            self.assertEqual(selected.read_text(), "current-outlet\n")
+            self.assertEqual(
+                receipt.read_text(), "keep-until-actual-restore\n"
+            )
+            original_custom = custom.read_bytes()
+            custom.write_bytes(original_custom + b"# changed\n")
+            originals = {
+                p: p.read_bytes()
+                for p in (custom, selected, receipt, rendered)
+            }
+            meta["files"][derived]["sha256"] = "0" * 64
+            meta_path.write_text(json.dumps(meta))
+            bad = fixture.run_shell(
+                ctl + "\n_smartdns_config_ctl restore\n", env=env
+            )
+            self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+            self.assertIn("member_sha_mismatch", bad.stdout)
+            self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+            meta["files"][derived]["sha256"] = hashlib.sha256(
+                payloads[derived]
+            ).hexdigest()
+            meta_path.write_text(json.dumps(meta))
+            restored = fixture.run_shell(
+                ctl + "\n_smartdns_config_ctl restore\n", env=env
+            )
+            self.assertEqual(
+                restored.returncode, 0, restored.stdout + restored.stderr
+            )
+            self.assertEqual(custom.read_bytes(), original_custom)
+            self.assertEqual(selected.read_text(), "current-outlet\n")
+            self.assertFalse(receipt.exists())
+
+
+class SelectedExit(unittest.TestCase):
+    def test_helper_ships_in_the_manifest_and_the_core_release(self):
+        row = (
+            "router/lib/smartdns_exit.py:"
+            "/usr/local/lib/surflare/smartdns_exit.py:644"
+        )
+        self.assertIn(
+            row,
+            (ROOT / "scripts/installed-files.list").read_text().splitlines(),
+        )
+        deploy = (ROOT / "scripts/surflare_deploy.sh").read_text()
+        keys = re.search(r"^CORE_BUNDLE_KEYS=\(\n.*?^\)", deploy, re.M | re.S)
+        if keys is None:
+            self.fail("core bundle key declaration missing")
+        predicate = re.search(
+            r"^_is_core_entry\(\) \{\n.*?^\}", deploy, re.M | re.S
+        )
+        if predicate is None:
+            self.fail("core bundle membership predicate missing")
+        result = subprocess.run(
+            [
+                "/bin/bash",
+                "-c",
+                keys.group()
+                + "\n"
+                + predicate.group()
+                + "\n_is_core_entry router/lib/smartdns_exit.py\n",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def setUp(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "smartdns_exit", ROOT / "router/lib/smartdns_exit.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("cannot load selected DNS helper")
+        self.helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.helper)
+        self.tmp = tempfile.TemporaryDirectory(prefix="selected-dns-")
+        self.addCleanup(self.tmp.cleanup)
+        self.conf = Path(self.tmp.name) / "conf"
+        self.conf.mkdir()
+        self.ca = Path(self.tmp.name) / "ca.pem"
+        self.ca.write_bytes(TEST_CA)
+        self.custom = self.conf / "custom.conf"
+        self.custom.write_text(
+            "serve-expired no\n"
+            "server 223.5.5.5 -group domestic -exclude-default-group\n"
+        )
+
+    def enroll(self):
+        with self.custom.open("a") as stream:
+            stream.write(f"conf-file {self.conf}/selected-exit.conf\n")
+
+    def test_unmanaged_is_a_true_noop(self):
+        before = self.custom.read_bytes()
+        self.assertEqual(
+            self.helper.prepare(self.conf, "zoro", self.ca), "unmanaged"
+        )
+        self.assertEqual(self.custom.read_bytes(), before)
+        self.assertFalse((self.conf / "selected-exit.conf").exists())
+
+    def test_render_pins_two_tls_names_to_the_selected_socks_port(self):
+        for mode, port in [("zoro", 7890), ("surflare", 10808)]:
+            with self.subTest(mode=mode):
+                text = self.helper.render(mode, str(self.ca)).decode()
+                self.assertIn(
+                    f"socks5://127.0.0.1:{port} -name selected", text
+                )
+                self.assertIn(
+                    "https://cloudflare-dns.com/dns-query -host-ip 1.1.1.1",
+                    text,
+                )
+                self.assertIn(
+                    "https://dns.google/dns-query -host-ip 8.8.8.8", text
+                )
+                self.assertEqual(text.count("-proxy selected"), 2)
+                self.assertNotIn("-no-check-certificate", text)
+        blocked = self.helper.render("blocked", str(self.ca)).decode()
+        self.assertNotIn("server-https", blocked)
+        self.assertNotIn("proxy-server", blocked)
+        self.assertIn("serve-expired no", blocked)
+
+    def test_prepare_is_idempotent_and_does_not_edit_site_rules(self):
+        self.enroll()
+        before = self.custom.read_bytes()
+        self.assertEqual(
+            self.helper.prepare(self.conf, "zoro", self.ca), "changed"
+        )
+        selected = self.conf / "selected-exit.conf"
+        self.assertEqual(
+            selected.read_bytes(), self.helper.render("zoro", str(self.ca))
+        )
+        stamp = selected.stat().st_mtime_ns
+        self.assertEqual(
+            self.helper.prepare(self.conf, "zoro", self.ca), "unchanged"
+        )
+        self.assertEqual(selected.stat().st_mtime_ns, stamp)
+        self.assertEqual(self.custom.read_bytes(), before)
+
+    def test_system_ca_symlink_is_valid_but_broken_or_bad_ca_is_refused(self):
+        self.enroll()
+        linked = self.ca.with_name("system-ca.pem")
+        linked.symlink_to(self.ca)
+        self.assertEqual(
+            self.helper.prepare(self.conf, "zoro", linked), "changed"
+        )
+        chain = self.ca.with_name("chain-ca.pem")
+        chain.symlink_to(linked)
+        self.assertEqual(
+            self.helper.prepare(self.conf, "zoro", chain), "changed"
+        )
+        before = (self.conf / "selected-exit.conf").read_bytes()
+        self.ca.unlink()
+        with self.assertRaises((OSError, ValueError)):
+            self.helper.prepare(self.conf, "surflare", chain)
+        self.assertEqual(
+            (self.conf / "selected-exit.conf").read_bytes(), before
+        )
+        self.ca.write_text("not a certificate\n")
+        with self.assertRaises((OSError, ValueError)):
+            self.helper.prepare(self.conf, "surflare", linked)
+        self.assertEqual(
+            (self.conf / "selected-exit.conf").read_bytes(), before
+        )
+
+    def test_invalid_mode_or_ca_keeps_the_working_fragment(self):
+        self.enroll()
+        self.helper.prepare(self.conf, "zoro", self.ca)
+        selected = self.conf / "selected-exit.conf"
+        before = selected.read_bytes()
+        for mode, ca in [
+            ("unknown", self.ca),
+            ("surflare", self.ca.with_name("absent")),
+        ]:
+            with self.subTest(mode=mode):
+                with self.assertRaises((OSError, ValueError)):
+                    self.helper.prepare(self.conf, mode, ca)
+                self.assertEqual(selected.read_bytes(), before)
+
+    def test_lost_or_conditional_or_duplicate_enrollment_is_refused(self):
+        self.enroll()
+        self.helper.prepare(self.conf, "zoro", self.ca)
+        ref = f"conf-file {self.conf}/selected-exit.conf\n"
+        for text in [
+            "serve-expired no\n",
+            ref * 2,
+            "group-begin foreign\n" + ref + "group-end\n",
+        ]:
+            with self.subTest(text=text):
+                self.custom.write_text(text)
+                with self.assertRaises(ValueError):
+                    self.helper.prepare(self.conf, "surflare", self.ca)
+
+    def test_activation_binds_loaded_process_config_ca_and_fragment(self):
+        import os
+
+        self.enroll()
+        rendered = Path(self.tmp.name) / "rendered.conf"
+        rendered.write_text(f"bind [::]:6053\nconf-file {self.custom}\n")
+        proc = Path(self.tmp.name) / "proc"
+        (proc / "200").mkdir(parents=True)
+        (proc / "200/cmdline").write_bytes(
+            b"/usr/sbin/smartdns\0-f\0-c\0" + os.fsencode(rendered) + b"\0"
+        )
+        fields = ["S", "1", "200", "200"] + ["0"] * 15 + ["77", "0"]
+        (proc / "200/stat").write_text("200 (smartdns) " + " ".join(fields))
+        state = Path(self.tmp.name) / "state"
+        self.helper.prepare(self.conf, "zoro", self.ca, rendered=rendered)
+        identity = self.helper.activation_identity(
+            self.conf, "zoro", self.ca, rendered, "stable-one", "200:77", proc
+        )
+        self.assertFalse(self.helper.check_activation(state, identity))
+        self.helper.record_activation(state, identity)
+        self.assertTrue(self.helper.check_activation(state, identity))
+        for key in ("stable", "ca", "processes", "fragment", "mode"):
+            altered = dict(identity, **{key: "different"})
+            self.assertFalse(self.helper.check_activation(state, altered), key)
+        self.helper.invalidate_activation(state)
+        self.assertFalse(self.helper.check_activation(state, identity))
+        (proc / "200/cmdline").write_bytes(
+            b"/usr/sbin/smartdns\0-c\0/other.conf\0"
+        )
+        with self.assertRaises(ValueError):
+            self.helper.activation_identity(
+                self.conf,
+                "zoro",
+                self.ca,
+                rendered,
+                "stable-one",
+                "200:77",
+                proc,
+            )
+
+    def test_activation_refuses_invalid_process_evidence(self):
+        import os
+
+        self.enroll()
+        rendered = Path(self.tmp.name) / "rendered.conf"
+        rendered.write_text(f"conf-file {self.custom}\n")
+        self.helper.prepare(self.conf, "zoro", self.ca, rendered=rendered)
+        proc = Path(self.tmp.name) / "proc"
+        for pid in (200, 201):
+            directory = proc / str(pid)
+            directory.mkdir(parents=True)
+            (directory / "cmdline").write_bytes(
+                b"/usr/sbin/smartdns\0-c\0" + os.fsencode(rendered) + b"\0"
+            )
+
+        def stat(state="S", ticks="77"):
+            fields = [state, "1", "200", "200"] + ["0"] * 15 + [ticks, "0"]
+            return "200 (smartdns) " + " ".join(fields)
+
+        (proc / "200/stat").write_text(stat())
+        (proc / "201/stat").write_text(stat(ticks="88"))
+        valid = self.helper.activation_identity(
+            self.conf,
+            "zoro",
+            self.ca,
+            rendered,
+            "stable",
+            "201:88 200:77",
+            proc,
+        )
+        self.assertEqual(valid["processes"], "200:77 201:88")
+        for tokens in (
+            "",
+            "1:77",
+            "0:77",
+            "200:bad",
+            "bad:77",
+            "200",
+            "200:77:88",
+            "200:78",
+            "200:77 201:89",
+        ):
+            with self.subTest(tokens=tokens):
+                with self.assertRaises((ValueError, OSError)):
+                    self.helper.activation_identity(
+                        self.conf,
+                        "zoro",
+                        self.ca,
+                        rendered,
+                        "stable",
+                        tokens,
+                        proc,
+                    )
+        for state in ("Z", "X", "x"):
+            with self.subTest(state=state):
+                (proc / "200/stat").write_text(stat(state))
+                with self.assertRaises(ValueError):
+                    self.helper.activation_identity(
+                        self.conf,
+                        "zoro",
+                        self.ca,
+                        rendered,
+                        "stable",
+                        "200:77",
+                        proc,
+                    )
+        (proc / "200/stat").write_text(stat())
+        (proc / "200/cmdline").write_bytes(
+            b"/usr/sbin/smartdns\0-c\0"
+            + os.fsencode(rendered)
+            + b"\0-c\0"
+            + os.fsencode(rendered)
+            + b"\0"
+        )
+        with self.assertRaises(ValueError):
+            self.helper.activation_identity(
+                self.conf, "zoro", self.ca, rendered, "stable", "200:77", proc
+            )
+
+    def test_activation_hashes_the_same_fragment_bytes_it_validates(self):
+        import hashlib
+        import os
+        from unittest.mock import patch
+
+        self.enroll()
+        rendered = Path(self.tmp.name) / "rendered.conf"
+        rendered.write_text(f"conf-file {self.custom}\n")
+        proc = Path(self.tmp.name) / "proc"
+        (proc / "200").mkdir(parents=True)
+        (proc / "200/cmdline").write_bytes(
+            b"/usr/sbin/smartdns\0-c\0" + os.fsencode(rendered) + b"\0"
+        )
+        fields = ["S", "1", "200", "200"] + ["0"] * 15 + ["77", "0"]
+        (proc / "200/stat").write_text("200 (smartdns) " + " ".join(fields))
+        self.helper.prepare(self.conf, "zoro", self.ca, rendered=rendered)
+        selected = self.conf / "selected-exit.conf"
+        payload = selected.read_bytes()
+        original = Path.read_bytes
+        reads = []
+
+        def read(path):
+            if path == selected:
+                reads.append(path)
+                return (
+                    payload if len(reads) == 1 else b"unvalidated-fragment\n"
+                )
+            return original(path)
+
+        with patch.object(Path, "read_bytes", read):
+            identity = self.helper.activation_identity(
+                self.conf, "zoro", self.ca, rendered, "stable", "200:77", proc
+            )
+        self.assertEqual(
+            identity["fragment"], hashlib.sha256(payload).hexdigest()
+        )
+        self.assertEqual(len(reads), 1)
+
+    def test_rendered_include_is_required_and_cannot_bypass_custom(self):
+        self.enroll()
+        rendered = Path(self.tmp.name) / "rendered.conf"
+        for text in [
+            "bind [::]:6053\n",
+            f"conf-file {self.custom}\n" * 2,
+            f"conf-file {self.custom}\nserver 8.8.8.8\n",
+        ]:
+            with self.subTest(text=text):
+                rendered.write_text(text)
+                with self.assertRaises(ValueError):
+                    self.helper.prepare(
+                        self.conf, "zoro", self.ca, rendered=rendered
+                    )
+        rendered.write_text(f"conf-file {self.custom}\n")
+        self.assertEqual(
+            self.helper.prepare(self.conf, "zoro", self.ca, rendered=rendered),
+            "changed",
+        )
+
+    def test_include_cannot_escape_through_a_symlinked_parent(self):
+        self.enroll()
+        self.helper.prepare(self.conf, "zoro", self.ca)
+        selected = self.conf / "selected-exit.conf"
+        before = selected.read_bytes()
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "extra.conf").write_text("serve-expired no\n")
+        (self.conf / "linked").symlink_to(outside, target_is_directory=True)
+        with self.custom.open("a") as stream:
+            stream.write("conf-file linked/extra.conf\n")
+        with self.assertRaises(ValueError):
+            self.helper.prepare(self.conf, "surflare", self.ca)
+        self.assertEqual(selected.read_bytes(), before)
+
+    def test_unenrolled_unrelated_syntax_remains_untouched(self):
+        for data in (
+            b"address /local/1.2.3.4 # quote '\n",
+            b"# site note \xff\n",
+            b"address /local/'unfinished\n",
+        ):
+            with self.subTest(data=data):
+                self.custom.write_bytes(data)
+                self.assertEqual(
+                    self.helper.prepare(self.conf, "zoro", self.ca),
+                    "unmanaged",
+                )
+                self.assertEqual(self.custom.read_bytes(), data)
+                self.assertFalse((self.conf / "selected-exit.conf").exists())
+
+    def test_ca_token_characters_are_refused_before_fragment_changes(self):
+        self.enroll()
+        self.helper.prepare(self.conf, "zoro", self.ca)
+        selected = self.conf / "selected-exit.conf"
+        before = selected.read_bytes()
+        for character in ("'", '"', "\\"):
+            with self.subTest(character=character):
+                ca = self.ca.with_name("bad" + character + "ca.pem")
+                ca.write_bytes(self.ca.read_bytes())
+                with self.assertRaises(ValueError):
+                    self.helper.prepare(self.conf, "surflare", ca)
+                self.assertEqual(selected.read_bytes(), before)
+
+    def test_competing_default_upstream_is_refused_before_writing(self):
+        self.enroll()
+        with self.custom.open("a") as stream:
+            stream.write("server 8.8.8.8 -group foreign\n")
+        with self.assertRaises(ValueError):
+            self.helper.prepare(self.conf, "zoro", self.ca)
+        self.assertFalse((self.conf / "selected-exit.conf").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

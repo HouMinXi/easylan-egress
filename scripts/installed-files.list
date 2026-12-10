@@ -9,6 +9,7 @@
 # installing it would replace working site config with examples.
 surflare_watchdog.sh:/usr/local/sbin/surflare_watchdog.sh:755
 router/lib/dns_transition.py:/usr/local/lib/surflare/dns_transition.py:644
+router/lib/smartdns_exit.py:/usr/local/lib/surflare/smartdns_exit.py:644
 surflare_l4_probe.sh:/usr/local/sbin/surflare_l4_probe.sh:755
 surflare_log_health.sh:/usr/local/sbin/surflare_log_health.sh:755
 surflare-update.sh:/usr/local/sbin/surflare-update.sh:755

@@ -4,18 +4,16 @@ speed-check-mode ping,tcp:80,tcp:443
 
 # SmartDNS - Trusted CN/Foreign DNS Split
 # Design:
-#   domestic group: CN DoT + plain UDP fallback, -exclude-default-group
-#   default group:  foreign DNS via VPN (1.1.1.1/8.8.8.8)
-#   Cross-validation: SmartDNS queries ALL servers in a group concurrently
-#   Hot backup: multiple servers per group, fastest valid result wins
+#   domestic group: CN DoT/DoH, excluded from the default group
+#   default group: Cloudflare and Google DoH through the selected local proxy
+#   Concurrent replies are not consensus; both providers share that proxy
 
 # Listen port (used by dnsmasq as upstream)
 bind :6053
 
-# Cache: serve stale during refresh, 4K entries
+# Cache: no expired answers after the selected exit changes
 cache-size 4096
-serve-expired yes
-serve-expired-ttl 3600
+serve-expired no
 
 # -- Bootstrap DNS --------------------------------------------------------
 # Used ONLY to resolve DoT/DoH server hostnames (e.g., dns.alidns.com)
@@ -38,12 +36,10 @@ server-https https://dns.alidns.com/dns-query -group domestic -exclude-default-g
 # (spec 2026-09-12-cn-dns-view), so the UDP lines are removed, not kept
 # as fallback.
 
-# -- Foreign DNS (default group, via VPN) --------------------------------
-# These packets are marked 0x1 by surflare OUTPUT chain -> go through VPN
-# When VPN is down: timeout -> foreign domains fail gracefully (CN still works)
-server 1.1.1.1 -group foreign
-server 8.8.8.8 -group foreign
-server 1.0.0.1 -group foreign
+# -- Foreign DNS (derived from the explicit selected exit) ----------------
+# Enroll only after checking the complete rendered include tree and CA bundle.
+# The lifecycle controller writes this file; deployment alone does not enroll.
+conf-file /etc/smartdns/selected-exit.conf
 
 # -- CN domain list -> domestic group ------------------------------------
 conf-file /etc/smartdns/domain-set/cn_domains.conf

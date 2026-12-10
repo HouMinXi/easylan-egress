@@ -40,6 +40,7 @@ _REMOTE_BACKUP_DIR=""
 CORE_BUNDLE_KEYS=(
 	"surflare_watchdog.sh"
 	"router/lib/dns_transition.py"
+	"router/lib/smartdns_exit.py"
 	"router/zoro-exit"
 	"router/services/procd/surflare-watchdog"
 	"router/services/procd/surflare-bootlock"

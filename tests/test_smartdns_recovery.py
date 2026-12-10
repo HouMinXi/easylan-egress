@@ -149,7 +149,8 @@ class SmartDNSRecoveryTests(unittest.TestCase):
         return server
 
     def run_shell(self, script: str, timeout: int = 25, env: dict[str, str] | None = None):
-        use_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp"}
+        use_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp",
+                   "SMARTDNS_EXIT_HELPER": str(ROOT / "router/lib/smartdns_exit.py")}
         if env:
             use_env.update(env)
         return subprocess.run(
@@ -199,6 +200,14 @@ class SmartDNSRecoveryTests(unittest.TestCase):
                 "_smartdns_probe",
                 "_smartdns_probe_with_fallback",
                 "_smartdns_config_ctl",
+                "_smartdns_exit_ctl",
+                "_smartdns_exit_mode",
+                "_smartdns_ensure_exit",
+                "_smartdns_switch_exit",
+                "_smartdns_bounded_command",
+                "_smartdns_complete_activation",
+                "_manage_smartdns_locked",
+                "_manage_smartdns_body",
                 "_smartdns_purge_caches",
                 "_smartdns_bounce_and_flush",
                 "_smartdns_record_ledger",

@@ -2068,8 +2068,9 @@ for scenario in off unknown unreadable lost missing-route listener http dns-fail
 	fi
 done
 
-# The reported target has to be the address the probe body actually sends to.
-body_addr=$(sed -n 's/.*os\.environ\.get("DNS_PROBE_ADDR") or "\([0-9.]*\)".*/\1/p' "$SCRIPT" | head -1)
+# The fixed target is passed to the shared probe without a second address.
+# test_smartdns_exit.py also checks the destination with a real UDP listener.
+body_key=$(sed -n 's/^server = os.environ\["\([A-Z_]*\)"\]$/\1/p' "$SCRIPT")
 const_addr=$(sed -n 's/^DNS_PROBE_ADDR=\([0-9.]*\)$/\1/p' "$SCRIPT" | head -1)
 reset_state
 add_zoro
@@ -2078,11 +2079,13 @@ add_dns
 : >"$IPDIR/route"
 out=$(run check)
 rc=$?
-if [ "$rc" -eq 0 ] && [ "$body_addr" = "$const_addr" ] && [ -n "$const_addr" ] &&
+if [ "$rc" -eq 0 ] && [ "$body_key" = DNS_PROBE_ADDR ] &&
+	[ -n "$const_addr" ] &&
+	grep -F "DNS_PROBE_ADDR=\"\$DNS_PROBE_ADDR\"" "$SCRIPT" >/dev/null &&
 	has "$out" "probe_dns_target=$const_addr"; then
 	ok 'the reported probe target is the address the body sends to'
 else
-	bad "probe target and body disagree [rc=$rc body=$body_addr const=$const_addr out=$out]"
+	bad "probe target and body disagree [rc=$rc key=$body_key const=$const_addr out=$out]"
 fi
 
 # An interpreter that cannot run is a probe that never ran, not a failed probe.
@@ -2797,5 +2800,156 @@ else
 	bad "check hid absent table under request=on [rc=$rc_chk_nt] $out_chk_nt"
 fi
 
+cat >"$BIN/dns-control" <<'EOF'
+#!/bin/sh
+printf '%s:%s\n' "$1" "${2:-}" >>"${FAKE_DNS_CONTROL_LOG:?}"
+case "$1" in
+inspect) printf 'managed\n'; exit 0 ;;
+ensure) exit "${FAKE_DNS_ENSURE_RC:-4}" ;;
+switch)
+	[ "$2" != zoro ] || exit "${FAKE_DNS_SWITCH_RC:-0}"
+	[ -n "$(grep zoro-exit "${FAKE_NFT_STATE:?}")" ] || exit 12
+	[ -e "${FAKE_LISTEN_FLAG:?}" ] || exit 13
+	if [ "${FAKE_DNS_OFF_INTERRUPT:-0}" = 1 ]; then
+		kill -TERM "$PPID"
+	fi
+	exit "${FAKE_DNS_SWITCH_RC:-0}"
+	;;
+esac
+exit 3
+EOF
+chmod 755 "$BIN/dns-control"
+export ZORO_DNS_CONTROL="$BIN/dns-control" FAKE_DNS_CONTROL_LOG="$TMP/dns-control.log"
+
+reset_state
+: >"$FAKE_DNS_CONTROL_LOG"
+printf 'off\n' >"$TMP/requested"
+: >"$FAKE_LISTEN_FLAG"
+out=$(FAKE_DNS_SWITCH_RC=1 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = off ] &&
+	[ -e "$FAKE_LISTEN_FLAG" ] && grep -qx 'switch:zoro' "$FAKE_DNS_CONTROL_LOG" &&
+	grep -qx 'switch:surflare' "$FAKE_DNS_CONTROL_LOG" &&
+	! grep -q zoro-exit "$STATE" &&
+	! grep -q zoro-exit "$FAKE_SF_PRE_STATE" &&
+	! grep -q zoro-exit "$FAKE_SF_OUT_STATE" &&
+	! grep -q zoro-exit "$FAKE_KS_OUT_STATE" &&
+	[ ! -e "$IPDIR/rule" ] && [ ! -e "$IPDIR/route" ]; then
+	ok 'failed DNS activation preserves prior intent and listener, removing new routes'
+else
+	bad "on ignored failed DNS activation [rc=$rc out=$out]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+: >"$FAKE_LISTEN_FLAG"
+printf 'on\n' >"$TMP/requested"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(FAKE_DNS_SWITCH_RC=1 run off 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = on ] &&
+	[ -e "$FAKE_LISTEN_FLAG" ] && [ ! -s "$SERVICE_LOG" ] &&
+	grep -q zoro-exit "$STATE" && grep -qx 'switch:surflare' "$FAKE_DNS_CONTROL_LOG"; then
+	ok 'off verifies replacement DNS before deleting routes or stopping Xray'
+else
+	bad "off removed a needed outlet before DNS activated [rc=$rc out=$out]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+: >"$FAKE_LISTEN_FLAG"
+printf 'off\n' >"$TMP/requested"
+out=$(run ensure 2>&1)
+rc=$?
+if [ "$rc" -eq 4 ] && has "$out" 'health=deferred' && has "$out" 'reason=dns' &&
+	grep -q zoro-exit "$STATE" && [ ! -s "$SERVICE_LOG" ]; then
+	ok 'ensure defers DNS before cleaning an interrupted off'
+else
+	bad "ensure cleaned an outlet still selected by DNS [rc=$rc out=$out]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+: >"$FAKE_LISTEN_FLAG"
+printf 'on\n' >"$TMP/requested"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(run on --repair 2>&1)
+rc=$?
+if [ "$rc" -eq 4 ] && has "$out" 'health=deferred' && has "$out" 'reason=dns' &&
+	! grep -q '^switch:' "$FAKE_DNS_CONTROL_LOG"; then
+	ok 'listener repair hands DNS to the bounded controller instead of a long activation'
+else
+	bad "repair hid or ran DNS activation [rc=$rc out=$out]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+: >"$FAKE_LISTEN_FLAG"
+printf 'on\n' >"$TMP/requested"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(FAKE_DNS_SWITCH_RC=0 run off 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/requested")" = off ] &&
+	[ ! -e "$FAKE_LISTEN_FLAG" ] && grep -qx 'switch:surflare' "$FAKE_DNS_CONTROL_LOG"; then
+	ok 'verified off activates Surflare while old routes and listener are still present'
+else
+	bad "off ordering failed [rc=$rc out=$out]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+: >"$FAKE_LISTEN_FLAG"
+printf 'on\n' >"$TMP/requested"
+out=$(FAKE_DNS_OFF_INTERRUPT=1 run off 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = on ] &&
+	[ -e "$FAKE_LISTEN_FLAG" ] && grep -q zoro-exit "$STATE"; then
+	ok 'interrupted DNS switch preserves old intent and listener'
+else
+	bad "interrupted off lost the active outlet [rc=$rc out=$out]"
+fi
+
+reset_state
+: >"$FAKE_LISTEN_FLAG"
+printf 'bogus\n' >"$TMP/requested"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(run off --force 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = bogus ] &&
+	[ -e "$FAKE_LISTEN_FLAG" ] && [ ! -s "$MUT" ] && [ ! -s "$SERVICE_LOG" ]; then
+	ok 'managed force does not bypass an unknown requested state'
+else
+	bad "force bypassed managed state validation [rc=$rc out=$out]"
+fi
+reset_state
+printf 'bogus\n' >"$TMP/requested"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(run on --repair 2>&1)
+rc=$?
+if [ "$rc" -eq 3 ] && has "$out" 'health=unknown' &&
+	has "$out" 'reason=request-unreadable' && [ ! -s "$MUT" ] &&
+	[ ! -s "$SERVICE_LOG" ] && [ "$(cat "$TMP/requested")" = bogus ] &&
+	! grep -q '^switch:' "$FAKE_DNS_CONTROL_LOG"; then
+	ok 'managed repair preserves the unreadable-request verdict before DNS activation'
+else
+	bad "managed repair hid an unknown request [rc=$rc out=$out]"
+fi
+unset ZORO_DNS_CONTROL
+
 echo "pass=$pass fail=$fail"
-[ "$fail" -eq 0 ] && [ "$pass" -eq 189 ]
+[ "$fail" -eq 0 ] && [ "$pass" -eq 197 ]

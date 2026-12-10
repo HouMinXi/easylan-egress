@@ -63,6 +63,57 @@ Bundle `--rollback` cannot undo direct file copies. Reverting a direct install
 requires a complete known-good source version and the same reinstall/check
 sequence; retain site-specific configuration separately as described above.
 
+## Selected-exit SmartDNS enrollment
+
+Installing the selected-exit helper does not change an existing resolver
+configuration. Keep `/etc/smartdns` and its UCI settings as site data, not as
+files to replace from this repository. The controller manages only
+`/etc/smartdns/selected-exit.conf` and its runtime activation record.
+
+Before enrollment, back up the actual UCI file, rendered root configuration
+and complete include tree. Check that the root includes `custom.conf` exactly
+once and that the custom file includes `selected-exit.conf` exactly once,
+outside any query-rule group. Remove competing default upstreams from the
+rendered and included files. Domestic and bootstrap upstreams must remain
+excluded from the default group. Use `serve-expired no`; the template preserves
+the domestic domain lists, local rules and nftset writers. Confirm the system
+CA bundle is readable and parses as certificates. Symlinks and symlink chains
+are accepted when their final target is a readable regular CA bundle; a missing
+target or invalid certificate data is refused before changing the fragment.
+The target need not live under `/etc/ssl`. Check the loaded SmartDNS version
+and the local proxy listeners before activating the new configuration.
+
+The explicit requested state selects the foreign resolver transport:
+
+| Session mode | Requested state | Foreign upstreams |
+| --- | --- | --- |
+| surflare or retired | on | Cloudflare and Google DoH through Zoro SOCKS on 7890 |
+| surflare | off or unset | The same DoH providers through Surflare diagnostic SOCKS on 10808 |
+| retired | off or unset | No default foreign upstream; domestic and local rules remain |
+
+An unset request stays unset. Unknown request or session values refuse a
+managed transition, including forced off. There is no uplink-driven fallback.
+Both providers share one proxy, so their transport can fail together; parallel
+queries do not establish agreement between their answers. Fixed host IPs avoid
+bootstrap recursion without disabling TLS server-name or certificate checks.
+
+Explicit on/off activation restarts and verifies SmartDNS, flushes dnsmasq,
+and binds the resulting configuration, CA and process instances to an
+activation record. Off activates the replacement DNS path before deleting
+Zoro routes or stopping Xray. A failed activation retains the listener and
+reports failure. Ensure does not restart DNS; it reports a DNS handoff to the
+watchdog's bounded recovery controller. A lost or changed activation record
+requires verified activation, not a healthy-old-process shortcut. Invalid
+configuration and exhausted recovery have separate alert cooldowns.
+
+Last-good recovery excludes the generated fragment and derives it again from
+the current request. An older snapshot that removes enrollment or restores
+competing default upstreams is refused without rewriting the live files.
+Verify actual LAN answers separately from an explicit remote-resolver probe;
+a successful UDP transaction without a matching address answer is not a
+successful resolution. Production enrollment and any associated restart still
+require a separately authorized maintenance action.
+
 ## What a major jump changes that a minor one does not
 
 - **The packet steering implementation.** With `packet_steering=0` the 24.10
