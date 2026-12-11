@@ -39,7 +39,7 @@ When `/etc/zoro-exit.requested` cannot be read reliably, `on --repair` exits `3`
 
 `status` prints `mode`, `nft`, `route`, `xray_listening`, `surflare_10800` (inspecting `:10800` only, printing `no` in `retired` mode), `order`, `dns` (when `mode` is not `off`), and `probe_dns_*` fields (`skipped` in `status`). When `/etc/zoro-exit.requested` is `on` and fewer than four inspected chains exist, `status` exits `4` early with `mode=lost`, `nft=missing`, and `reason=no-table`, omitting `preserved_tagged_rules`.
 
-`check` performs a read-only SOCKS probe against `127.0.0.1:7890` (`probe_scope=socks`) and a direct UDP DNS query observation (`probe_dns_*`) without mutating kernel state:
+`check` performs a read-only SOCKS probe against `127.0.0.1:7890` (`probe_scope=socks`) when the inspected on-state permits it. Probing requires the five DNS rules, the policy route, an active `:7895` listener, and no detected data-rule misordering (`order=ok` or `unverified`). The direct UDP DNS observation then runs only if curl completes with HTTP `200` or `204`; otherwise `probe_dns=skipped` still includes the fixed DNS scope and target. Neither probe mutates kernel state:
 
 | Field | Meaning and Contract |
 | :--- | :--- |
@@ -47,8 +47,10 @@ When `/etc/zoro-exit.requested` cannot be read reliably, `on --repair` exits `3`
 | `nft=ok` / `nft=missing` | Presence of all four inspected `nftables` chains (`sw_lan_tproxy`, `surflare` prerouting/output, `killswitch`) |
 | `dns=ok\|missing\|misplaced\|residue` | Presence and ordering check for the five shared-chain Zoro DNS rules (`missing`, `misplaced`, or `residue` exits `1`) |
 | `fallback=ok` / `fallback=missing` | Presence of the Surflare `:10800` `tproxy` rule text (`missing` in `retired` mode; not proof that Surflare passes packets) |
+| `probe_curl_exit` | curl's exit code for the SOCKS HTTP probe: `0` means the transfer completed, not that HTTP or DNS passed. Omitted when curl did not run. |
+| `probe_http` | HTTP status after a completed transfer; `000` on a curl failure, even if headers arrived first; `skipped` when curl did not run. |
 | `probe_dns_scope=router-external-ipv4-udp` | Fixed DNS probe scope; `probe_dns_target` prints the exact constant address dialed by the probe |
-| `probe_dns=ok\|fail\|skipped` | `ok` verifies a matching DNS transaction ID reply; `skipped` pairs with `probe_dns_reason=interpreter-unavailable` or `probe-error` |
+| `probe_dns=ok\|fail\|skipped` | `ok` requires a valid answer to the fixed query, including transaction, question, reply code and reachable answer-chain validation. An unavailable DNS observation has `probe_dns_reason=interpreter-unavailable` or `probe-error`, and `check` exits `1`. Earlier state or SOCKS failures leave DNS skipped without a reason; their own return code applies. |
 | `probe_dns_egress=unverified` | Note clarifying that local transaction ID confirmation does not prove Zoro tunnel egress |
 | `dns_lan=not-checked` | Note clarifying that `check` does not verify downstream `br-lan` client DNS behavior |
 

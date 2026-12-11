@@ -359,6 +359,19 @@ bad() {
 has() { # literal match: an expected value with a dot must not become a wildcard
 	printf '%s\n' "$1" | grep -qxF -- "$2"
 }
+no_curl_status() {
+	! printf '%s\n' "$1" | grep -q '^probe_curl_exit='
+}
+dns_scope_matches() {
+	output=$1
+	outcome=$2
+	printf '%s\n' "$output" | grep -xE 'probe_dns(_scope|_egress)?=|dns_lan=' >/dev/null 2>&1 && return 1
+	[ "$(printf '%s\n' "$output" | grep -c '^probe_dns_scope=router-external-ipv4-udp$')" -eq 1 ] &&
+		[ "$(printf '%s\n' "$output" | grep -c '^probe_dns_target=1\.1\.1\.1$')" -eq 1 ] &&
+		[ "$(printf '%s\n' "$output" | grep -c "^probe_dns=$outcome$")" -eq 1 ] &&
+		[ "$(printf '%s\n' "$output" | grep -c '^probe_dns_egress=unverified$')" -eq 1 ] &&
+		[ "$(printf '%s\n' "$output" | grep -c '^dns_lan=not-checked$')" -eq 1 ]
+}
 # The matcher is only literal while it is pinned: an expected value containing a dot
 # must not match a different string, so restoring a regex match fails here.
 if has 'mode=off' 'mode.off'; then
@@ -427,6 +440,7 @@ out=$(FAKE_LISTEN=none run check)
 rc=$?
 [ "$rc" -eq 0 ] && has "$out" 'mode=off' && has "$out" 'route=missing' &&
 	has "$out" 'xray_listening=no' && has "$out" 'probe=skipped' &&
+	no_curl_status "$out" && [ ! -s "$CURL_LOG" ] &&
 	[ ! -s "$MUT" ] && [ ! -s "$SERVICE_LOG" ]
 if [ $? -eq 0 ]; then ok 'off state is measured and read-only'; else bad 'off state is measured and read-only'; fi
 
@@ -443,20 +457,95 @@ rc=$?
 	grep -q -- '--socks5-hostname 127.0.0.1:7890' "$CURL_LOG"
 if [ $? -eq 0 ]; then ok 'healthy on path is measured and read-only'; else bad 'healthy on path is measured and read-only'; fi
 
-reset_state
-out=$(FAKE_HTTP=000 FAKE_CURL_RC=7 run on 2>&1)
-rc=$?
-[ "$rc" -ne 0 ] && ! grep -q 'comment "zoro-exit"' "$STATE" && [ ! -f "$IPDIR/route" ] && [ ! -e "$TMP/requested" ]
-if [ $? -eq 0 ]; then ok 'on preflight failure changes nothing'; else bad 'on preflight failure changes nothing'; fi
+for row in '7|000|000' '28|204|000' '0|503|503'; do
+	reset_state
+	IFS='|' read -r curl_rc http expected_http <<EOF
+$row
+EOF
+	out=$(FAKE_HTTP="$http" FAKE_CURL_RC="$curl_rc" run on 2>&1)
+	rc=$?
+	if [ "$rc" -eq 1 ] &&
+		has "$out" "ERROR: Zoro uplink probe failed (HTTP $expected_http, curl transfer exit $curl_rc); not switching" &&
+		! grep -q 'comment "zoro-exit"' "$STATE" &&
+		[ ! -f "$IPDIR/route" ] && [ ! -e "$TMP/requested" ] &&
+		[ ! -s "$MUT" ] && [ ! -s "$SERVICE_LOG" ]; then
+		ok "on preflight rejects curl $curl_rc HTTP $http without switching"
+	else
+		bad "on preflight accepted curl $curl_rc HTTP $http [rc=$rc] $out"
+	fi
+done
+
+for row in '7|000|000|fail|1' '28|204|000|fail|1' \
+	'60|000|000|fail|1' '0|503|503|fail|1' \
+	'0|204|204|ok|0' '0|200|200|ok|0'; do
+	reset_state
+	add_zoro
+	add_dns
+	: >"$IPDIR/rule"
+	: >"$IPDIR/route"
+	printf 'on\n' >"$TMP/requested"
+	state_before=$(cksum "$STATE" "$FAKE_SF_PRE_STATE" "$FAKE_SF_OUT_STATE" "$FAKE_KS_OUT_STATE" "$TMP/requested") || {
+		bad "cannot snapshot check state before curl case $row"
+		exit 1
+	}
+	IFS='|' read -r curl_rc http expected_http expected_result expected_rc <<EOF
+$row
+EOF
+	ip_before="$TMP/check-ip.$curl_rc-$http"
+	cp -R "$IPDIR" "$ip_before" || {
+		bad "cannot snapshot check routing before curl case $row"
+		exit 1
+	}
+	out=$(FAKE_HTTP="$http" FAKE_CURL_RC="$curl_rc" run check)
+	rc=$?
+	state_after=$(cksum "$STATE" "$FAKE_SF_PRE_STATE" "$FAKE_SF_OUT_STATE" "$FAKE_KS_OUT_STATE" "$TMP/requested") || {
+		bad "cannot snapshot check state after curl case $row"
+		exit 1
+	}
+	dns_calls=0
+	dns_result=skipped
+	if [ "$expected_result" = ok ]; then
+		dns_calls=1
+		dns_result=ok
+	fi
+	dns_report_ok=1
+	if [ "$expected_result" = ok ] && ! {
+		has "$out" 'mode=on' && has "$out" 'route=ok' &&
+			has "$out" 'xray_listening=yes'
+	}; then
+		dns_report_ok=0
+	fi
+	if [ "$rc" -eq "$expected_rc" ] &&
+		has "$out" "probe=$expected_result" &&
+		has "$out" "probe_curl_exit=$curl_rc" &&
+		has "$out" "probe_http=$expected_http" &&
+		dns_scope_matches "$out" "$dns_result" &&
+		! printf '%s\n' "$out" | grep -q '^probe_dns_reason=' &&
+		[ "$dns_report_ok" -eq 1 ] &&
+		[ "$(wc -l <"$CURL_LOG")" -eq 1 ] &&
+		[ "$(wc -l <"$DNS_LOG")" -eq "$dns_calls" ] &&
+		[ "$state_after" = "$state_before" ] &&
+		diff -r "$ip_before" "$IPDIR" >/dev/null &&
+		[ ! -s "$MUT" ] && [ ! -s "$SERVICE_LOG" ]; then
+		ok "check separates curl exit $curl_rc from HTTP $http"
+	else
+		bad "check separates curl exit $curl_rc from HTTP $http [rc=$rc] $out"
+	fi
+done
 
 reset_state
 add_zoro
+add_dns
 : >"$IPDIR/rule"
-: >"$IPDIR/route"
-out=$(FAKE_HTTP=000 FAKE_CURL_RC=7 run check)
+out=$(run check)
 rc=$?
-[ "$rc" -eq 1 ] && has "$out" 'probe=fail'
-if [ $? -eq 0 ]; then ok 'probe failure exits 1'; else bad 'probe failure exits 1'; fi
+if [ "$rc" -eq 1 ] && has "$out" 'route=missing' &&
+	has "$out" 'probe_http=skipped' && no_curl_status "$out" &&
+	[ ! -s "$CURL_LOG" ] && [ ! -s "$DNS_LOG" ]; then
+	ok 'missing route does not invent a curl result'
+else
+	bad 'missing route does not invent a curl result'
+fi
 
 reset_state
 add_zoro
@@ -536,16 +625,27 @@ fi
 reset_state
 out=$(FAKE_NFT_TABLE_RC=1 run check)
 rc=$?
-[ "$rc" -eq 3 ] && has "$out" 'mode=unknown' && has "$out" 'xray_listening=yes' &&
-	[ ! -s "$MUT" ] && [ ! -s "$SERVICE_LOG" ]
-if [ $? -eq 0 ]; then ok 'unreadable table is unknown'; else bad 'unreadable table is unknown'; fi
+if [ "$rc" -eq 3 ] && has "$out" 'mode=unknown' &&
+	has "$out" 'xray_listening=yes' && no_curl_status "$out" &&
+	[ ! -s "$CURL_LOG" ] && [ ! -s "$DNS_LOG" ] &&
+	[ ! -s "$MUT" ] && [ ! -s "$SERVICE_LOG" ]; then
+	ok 'unreadable table skips curl without inventing its status'
+else
+	bad 'unreadable table skips curl without inventing its status'
+fi
 
 reset_state
 printf 'on\n' >"$TMP/requested"
 out=$(run check)
 rc=$?
-[ "$rc" -eq 1 ] && has "$out" 'mode=lost'
-if [ $? -eq 0 ]; then ok 'requested on but rule gone is mode=lost'; else bad 'requested on but rule gone is mode=lost'; fi
+if [ "$rc" -eq 1 ] && has "$out" 'mode=lost' &&
+	no_curl_status "$out" && [ ! -s "$CURL_LOG" ] &&
+	[ ! -s "$DNS_LOG" ] && [ ! -s "$MUT" ] &&
+	[ ! -s "$SERVICE_LOG" ]; then
+	ok 'requested on but rule gone is mode=lost'
+else
+	bad 'requested on but rule gone is mode=lost'
+fi
 
 reset_state
 : >"$TMP/requested"
@@ -553,6 +653,16 @@ out=$(run status)
 rc=$?
 [ "$rc" -eq 3 ] && has "$out" 'mode=unknown'
 if [ $? -eq 0 ]; then ok 'status exits 3 for an unreadable requested state'; else bad 'status exits 3 for an unreadable requested state'; fi
+out=$(run check)
+rc=$?
+if [ "$rc" -eq 3 ] && has "$out" 'mode=unknown' &&
+	no_curl_status "$out" && [ ! -s "$CURL_LOG" ] &&
+	[ ! -s "$DNS_LOG" ] && [ ! -s "$MUT" ] &&
+	[ ! -s "$SERVICE_LOG" ]; then
+	ok 'unrecognized requested state skips curl without inventing its status'
+else
+	bad 'unrecognized requested state skips curl without inventing its status'
+fi
 
 reset_state
 sed -i '/:10800/d' "$STATE"
@@ -882,11 +992,19 @@ rc=$?
 # --- the UDP DNS probe gates check ---
 reset_state
 run on >/dev/null 2>&1
+: >"$CURL_LOG"
+: >"$DNS_LOG"
 out=$(FAKE_DNS_RC=1 run check)
 rc=$?
-[ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'probe=fail' &&
-	ok "a dead DNS path fails the check" ||
-	bad "check ignored the DNS probe"
+if [ "$rc" -eq 1 ] && has "$out" 'probe=fail' &&
+	has "$out" 'probe_http=204' && has "$out" 'probe_curl_exit=0' &&
+	has "$out" 'probe_dns=fail' &&
+	[ "$(wc -l <"$CURL_LOG")" -eq 1 ] &&
+	[ "$(wc -l <"$DNS_LOG")" -eq 1 ]; then
+	ok "a dead DNS path fails the check"
+else
+	bad "a dead DNS path fails the check [rc=$rc out=$out]"
+fi
 
 # --- a refused switch leaves no DNS residue ---
 reset_state
@@ -1960,17 +2078,6 @@ else
 	bad "foreign comment text changed DNS health [rc=$rc out=$out]"
 fi
 
-dns_scope_matches() {
-	output=$1
-	outcome=$2
-	printf '%s\n' "$output" | grep -xE 'probe_dns(_scope|_egress)?=|dns_lan=' >/dev/null 2>&1 && return 1
-	[ "$(printf '%s\n' "$output" | grep -c '^probe_dns_scope=router-external-ipv4-udp$')" -eq 1 ] &&
-		[ "$(printf '%s\n' "$output" | grep -c '^probe_dns_target=1\.1\.1\.1$')" -eq 1 ] &&
-		[ "$(printf '%s\n' "$output" | grep -c "^probe_dns=$outcome$")" -eq 1 ] &&
-		[ "$(printf '%s\n' "$output" | grep -c '^probe_dns_egress=unverified$')" -eq 1 ] &&
-		[ "$(printf '%s\n' "$output" | grep -c '^dns_lan=not-checked$')" -eq 1 ]
-}
-
 reset_state
 add_zoro
 add_dns
@@ -2793,8 +2900,11 @@ reset_state
 printf 'on\n' >"$TMP/requested"
 out_chk_nt=$(FAKE_ABSENT_SF_OUTPUT=1 run check 2>&1)
 rc_chk_nt=$?
-if [ "$rc_chk_nt" -eq 4 ] && has "$out_chk_nt" 'mode=lost' && has "$out_chk_nt" 'nft=missing' &&
-	has "$out_chk_nt" 'reason=no-table'; then
+if [ "$rc_chk_nt" -eq 4 ] && has "$out_chk_nt" 'mode=lost' &&
+	has "$out_chk_nt" 'nft=missing' && has "$out_chk_nt" 'reason=no-table' &&
+	no_curl_status "$out_chk_nt" && [ ! -s "$CURL_LOG" ] &&
+	[ ! -s "$DNS_LOG" ] && [ ! -s "$MUT" ] &&
+	[ ! -s "$SERVICE_LOG" ]; then
 	ok 'check exits 4 and reports nft=missing when table/chain is absent while request is on'
 else
 	bad "check hid absent table under request=on [rc=$rc_chk_nt] $out_chk_nt"
@@ -2952,4 +3062,4 @@ fi
 unset ZORO_DNS_CONTROL
 
 echo "pass=$pass fail=$fail"
-[ "$fail" -eq 0 ] && [ "$pass" -eq 197 ]
+[ "$fail" -eq 0 ] && [ "$pass" -eq 206 ]

@@ -236,7 +236,7 @@ data_anchor() { echo 8; }
 dns_state() { echo ok; }
 route_ok() { return 0; }
 xray_up() { return 0; }
-probe_once() { _probe_code=204; return 0; }
+probe_once() { _probe_code=204; _probe_curl_exit=0; return 0; }
 do_check
 """
                             before = len(server.seen)
