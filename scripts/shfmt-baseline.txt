@@ -4,7 +4,7 @@
 # Every number below depends on the shfmt version the gate runs, so that version is
 # pinned in .github/workflows/ci.yml (SHFMT_VERSION) and the CI job asserts it.
 62	diag-proxy-broken.sh
-450	install.sh
+446	install.sh
 2	laptop/services/openrc/surflare-early-detector
 6	laptop/services/openrc/surflare-watchdog
 295	laptop/surflare_early_detector.sh

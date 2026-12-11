@@ -107,6 +107,7 @@ install -m 755 "$REPO/cross_validate_routes.py"   /usr/local/sbin/cross_validate
 install -m 755 "$REPO/setup_auth.sh"              /usr/local/sbin/setup_auth.sh
 
 if [ "$INIT" = "procd" ]; then
+	install -m 644 "$REPO/router/lib/smartdns_exit.py" /usr/local/lib/surflare/smartdns_exit.py
     # Router (N100/iStoreOS) -- LAN tproxy nft rule + required packages
 	install -m 644 "$_router_template" /etc/surflare-lan-tproxy.nft
     echo "  LAN tproxy rule installed (mode=${_deploy_mode}) -> /etc/surflare-lan-tproxy.nft"

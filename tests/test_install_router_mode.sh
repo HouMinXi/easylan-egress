@@ -29,7 +29,11 @@ in_lab() {
 	conf=/etc/surflare/mode.conf
 	wd=/usr/local/sbin/surflare_watchdog.sh
 	mkdir -p /usr/local/sbin /var/lock
-	printf 'DISTRIB_ID=OpenWrt\n' >/etc/openwrt_release
+	if [[ $scenario == systemd ]]; then
+		mkdir -p /run/systemd/system /etc/systemd/system /etc/systemd/system-sleep
+	else
+		printf 'DISTRIB_ID=OpenWrt\n' >/etc/openwrt_release
+	fi
 	: >/dev/kmsg
 	fail() {
 		printf 'FAIL %s: %s\n' "$CASE_ID" "$*"
@@ -56,6 +60,10 @@ in_lab() {
 		[[ $rc == 84 && $(cat "$scratch/package-call") == 'update -q' ]] ||
 			fail 'did not reach exactly one package update'
 		cmp -s /repo/surflare_watchdog.sh "$wd" || fail 'wrong installed watchdog'
+		cmp -s /repo/router/lib/smartdns_exit.py /usr/local/lib/surflare/smartdns_exit.py ||
+			fail 'wrong installed selected-exit helper'
+		[[ $(stat -c '%a' /usr/local/lib/surflare/smartdns_exit.py) == 644 ]] ||
+			fail 'wrong selected-exit helper permissions'
 		cmp -s /repo/router/lib/dns_transition.py /usr/local/lib/surflare/dns_transition.py ||
 			fail 'wrong installed DNS transition coordinator'
 		[[ $(stat -c '%a' /usr/local/lib/surflare/dns_transition.py) == 644 ]] ||
@@ -96,6 +104,24 @@ in_lab() {
 	*) exit 80 ;;
 	esac
 	case $scenario in
+	systemd)
+		# The installer child invokes this exported replacement.
+		# shellcheck disable=SC2329
+		systemctl() {
+			printf '%s\n' "$*" >>"$INSTALL_LAB/systemctl-call"
+			exit 85
+		}
+		export -f systemctl
+		install_stage
+		[[ $rc == 85 && $(cat "$scratch/systemctl-call") == daemon-reload ]] ||
+			fail 'host installer did not reach its service installation boundary'
+		cmp -s /repo/surflare_watchdog.sh "$wd" || fail 'wrong installed host watchdog'
+		[[ ! -e /usr/local/lib/surflare/smartdns_exit.py &&
+			! -L /usr/local/lib/surflare/smartdns_exit.py ]] ||
+			fail 'router-only selected-exit helper installed on a host'
+		[[ ! -e /etc/surflare-lan-tproxy.nft && ! -e $conf &&
+			! -s $scratch/package-call ]] || fail 'host install used the router payload'
+		;;
 	fresh)
 		install_stage "SURFLARE_MODE=$mode" "SURFLARE_SESSION_MODE=$session"
 		check_payload
@@ -220,5 +246,6 @@ for mode in rule global; do
 		done
 	done
 done
+run_case systemd global surflare
 printf 'RESULT: %s passed, %s failed\n' "$passed" "$failed"
-[[ $failed == 0 ]]
+[[ $passed == 57 && $failed == 0 ]]

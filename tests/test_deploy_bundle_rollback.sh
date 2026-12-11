@@ -149,6 +149,7 @@ EOF
 CORE_DESTS=(
 	"/usr/local/sbin/surflare_watchdog.sh:surflare_watchdog.sh:755"
 	"/usr/local/lib/surflare/dns_transition.py:router/lib/dns_transition.py:644"
+	"/usr/local/lib/surflare/smartdns_exit.py:router/lib/smartdns_exit.py:644"
 	"/usr/bin/zoro-exit:router/zoro-exit:755"
 	"/etc/init.d/surflare-watchdog:router/services/procd/surflare-watchdog:755"
 	"/etc/init.d/surflare-bootlock:router/services/procd/surflare-bootlock:755"
@@ -1966,6 +1967,7 @@ p = sys.argv[1]
 core = {
     "surflare_watchdog.sh",
     "router/lib/dns_transition.py",
+    "router/lib/smartdns_exit.py",
     "router/zoro-exit",
     "router/services/procd/surflare-bootlock",
     "router/services/procd/surflare-watchdog",
@@ -1973,7 +1975,7 @@ core = {
     "router/rule/hotplug-nftables-20-surflare-lan-tproxy",
 }
 keep = [l for l in open(p, encoding="utf-8") if l.strip() and not l.startswith("#") and l.split(":")[0] in core]
-assert len(keep) == 7
+assert len(keep) == 8
 open(p, "w", encoding="utf-8").writelines(keep)
 PYEOF
 cp -rp "$V1_REPO/." "$_exp_r1/"

@@ -16,12 +16,12 @@ fail=0
 ok() { echo "PASS: $*"; pass=$((pass + 1)); }
 bad() { echo "FAIL: $*"; fail=$((fail + 1)); }
 
-awk '/^_zoro_mode_loss_alert\(\) \{/ { i = 1 }
+# Require the complete top-level function, not a length tied to an old body.
+if ! awk '/^_zoro_mode_loss_alert\(\) \{/ { i = 1 }
 	i { print }
-	i && /^}$/ { exit }' "$WD" > "$TMP/func.sh"
-# A runaway guard, not a size contract: the body grows as the restore path
-# gains steps, and a number that tracks the real length only ever gets raised.
-if [ ! -s "$TMP/func.sh" ] || [ "$(wc -l < "$TMP/func.sh")" -gt 200 ]; then
+	i && /^}$/ { closed = 1; exit }
+	END { if (!closed) exit 1 }' "$WD" > "$TMP/func.sh" ||
+	! bash -n "$TMP/func.sh"; then
 	bad "could not extract _zoro_mode_loss_alert"
 	echo "RESULT: $pass passed, $fail failed"
 	exit 1
@@ -225,14 +225,12 @@ else
 	bad "a future-dated stamp stalled the restore"
 fi
 
-# 5d: an unwritable stamp dir skips the restore but still pages
+# 5d: a directory at the stamp path rejects writes even for namespace root.
 printf 'on\n' > "$TMP/state"
 rm -rf "$TMP/surflare"
-mkdir -p "$TMP/surflare"
-chmod 555 "$TMP/surflare"
+mkdir -p "$TMP/surflare/zoro_mode_restore.stamp"
 : > "$TMP/zoro_calls"
 run_case 0 'iifname "br-lan" tproxy ip to :10800' 0
-chmod 755 "$TMP/surflare"
 if ! grep -q 'zoro-exit ensure' "$TMP/zoro_calls" \
 	&& grep -q 'cannot write' "$TMP/log" \
 	&& [ "$(grep -c "^surflare: Zoro primary mode lost|" "$TMP/alerts")" -eq 1 ]; then

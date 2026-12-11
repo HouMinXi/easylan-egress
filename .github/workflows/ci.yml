@@ -282,7 +282,11 @@ jobs:
           test -n "$failed" || exit 0
           for t in $failed; do
             echo "::group::rerun $t"
-            timeout -k 5s 240s sh "tests/$t" 2>&1 | tail -n 80 || true
+            case "$(head -1 "tests/$t")" in
+              *bash*) interp="bash" ;;
+              *) interp="sh" ;;
+            esac
+            timeout -k 5s 240s "$interp" "tests/$t" 2>&1 | tail -n 80 || true
             echo "::endgroup::"
           done
 
