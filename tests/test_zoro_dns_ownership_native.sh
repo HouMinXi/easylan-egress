@@ -145,11 +145,12 @@ NFT="$TMP/nft-nn" dns_prerouting_ok tcp
 "$NFT" flush chain inet surflare output
 printf 'PASS native nft renders sw_lan_tproxy log/counter options and nft -nn numeric protocols cleanly\n'
 
-# Exercise the Python probe_dns body directly over loopback against real UDP
-# sockets for no-verdict (3), mismatch (1), timeout (1), and matching txid (0).
+# Run the extracted probe with its shipped parser against real UDP sockets.
+# A matching transaction without an answer must not certify resolution.
 DNSPY=/usr/bin/python3
+DNS_HELPER="$ROOT/router/lib/smartdns_exit.py"
 DNS_PROBE_ADDR=no-such-host.invalid
-export DNSPY DNS_PROBE_ADDR
+export DNSPY DNS_HELPER DNS_PROBE_ADDR
 probe_rc=0
 probe_dns || probe_rc=$?
 [ "$probe_rc" -eq 3 ]
@@ -163,6 +164,9 @@ s.bind(("127.0.0.1", 53))
 open(flag, "w").close()
 data, addr = s.recvfrom(512)
 if mode == "match":
+    answer = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton("192.0.2.8")
+    s.sendto(data[:2] + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0) + data[12:] + answer, addr)
+elif mode == "empty":
     s.sendto(data[:2] + struct.pack(">HHHHH", 0x8180, 1, 0, 0, 0) + data[12:], addr)
 elif mode == "mismatch":
     tid = struct.unpack(">H", data[:2])[0] ^ 1
@@ -197,12 +201,19 @@ wait "$_srv_pid" 2>/dev/null || true
 [ "$probe_rc" -eq 1 ]
 
 rm -f "$TMP/udp.ready"
+start_udp_responder empty "$TMP/udp.ready"
+probe_rc=0
+probe_dns || probe_rc=$?
+wait "$_srv_pid" 2>/dev/null || true
+[ "$probe_rc" -eq 2 ]
+
+rm -f "$TMP/udp.ready"
 start_udp_responder match "$TMP/udp.ready"
 probe_rc=0
 probe_dns || probe_rc=$?
 wait "$_srv_pid" 2>/dev/null || true
 [ "$probe_rc" -eq 0 ]
-printf 'PASS native probe body distinguishes no-verdict (3), mismatch/timeout (1), and matching txid (0)\n'
+printf 'PASS native probe body distinguishes no-verdict (3), mismatch/timeout (1), empty answer (2), and usable answer (0)\n'
 
 # Verify dns_preempt_lines joins wrapped multi-line rules before evaluation.
 wrapped_exempt_out=$(printf '%s\n' \

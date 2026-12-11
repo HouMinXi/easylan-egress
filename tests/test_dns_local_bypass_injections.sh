@@ -150,8 +150,11 @@ variant guard-below-not-reported guard-below-not-reported guard-below-not-report
 # named `router` with a sibling `tests/`.  A copy in $TMP silently runs the real
 # tools, fails a hundred cases and still prints the needle this arm greps, so the
 # shape below is what makes the arm mean anything.
-mkdir -p "$TMP/consumer/router" "$TMP/consumer/tests"
+mkdir -p "$TMP/consumer/router/lib" "$TMP/consumer/tests"
 : >"$TMP/consumer/tests/test_zoro_exit_check.sh"
+# The copied CLI resolves its coupled controller and parser from this root.
+cp "$SRC" "$TMP/consumer/surflare_watchdog.sh"
+cp router/lib/smartdns_exit.py "$TMP/consumer/router/lib/smartdns_exit.py"
 variant zoro-comment-strip zoro-comment-strip zoro-comment-strip router/zoro-exit
 # Control first: the same path shape with the shipped reader must be green, or the
 # arm below proves nothing about the strip.

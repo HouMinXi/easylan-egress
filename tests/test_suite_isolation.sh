@@ -103,5 +103,68 @@ else
 	bad "the runner would not notice a test writing into the repository"
 fi
 
+# Exercise the diagnostic step itself: a Bash-only failed test must be rerun
+# with Bash, while POSIX tests and a clean suite retain their own behavior.
+if /usr/bin/python3 -I -B - "$PWD" <<'PY'; then
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import textwrap
+
+workflow = (Path(sys.argv[1]) / ".github/workflows/ci.yml").read_text()
+step = workflow.split("      - name: show what failed\n", 1)[1]
+step = step.split("      - name:", 1)[0]
+block = textwrap.dedent(step.split("        run: |\n", 1)[1]).rstrip()
+if not block:
+    raise AssertionError("the workflow has no diagnostic command")
+
+with tempfile.TemporaryDirectory(prefix="ci-diagnostic-") as scratch:
+    root = Path(scratch)
+    (root / "tests").mkdir()
+    (root / "test_bash.sh").write_text(
+        '#!/bin/bash\n'
+        'if shopt -qo posix; then exit 9; fi\n'
+        'items=(one two)\nprintf "BASH_CASE:%s\\n" "${items[1]}"\nexit 1\n'
+    )
+    (root / "test_posix.sh").write_text(
+        '#!/bin/sh\nprintf "POSIX_CASE:ran\\n"\nexit 7\n'
+    )
+    for name in ("test_bash.sh", "test_posix.sh"):
+        (root / "tests" / name).write_bytes((root / name).read_bytes())
+    env = {"PATH": "/usr/bin:/bin", "HOME": scratch, "RUNNER_TEMP": scratch}
+    cases = [
+        ("plain", "test_bash.sh rc=1\n", ("test_bash.sh",)),
+        ("padded", "test_bash.sh                                rc=1\n", ("test_bash.sh",)),
+        ("indented", "    test_bash.sh rc=1\n", ("test_bash.sh",)),
+        ("reason", "test_bash.sh rc=1 (assertion failed)\n", ("test_bash.sh",)),
+        ("mixed", "test_bash.sh rc=1\ntest_posix.sh rc=7\n", ("test_bash.sh", "test_posix.sh")),
+        ("clean", "RESULT: hard_fails=0 skipped=0 broken=0\n", ()),
+    ]
+    for label, log, expected in cases:
+        (root / "suite.log").write_text(log)
+        run = subprocess.run(
+            ["/bin/bash", "-c", block], cwd=root, env=env,
+            capture_output=True, text=True, timeout=15,
+        )
+        output = run.stdout + run.stderr
+        groups = tuple(line.removeprefix("::group::rerun ")
+                       for line in run.stdout.splitlines()
+                       if line.startswith("::group::rerun "))
+        if run.returncode != 0 or groups != expected:
+            raise AssertionError((label, run.returncode, groups, output))
+        for name, marker in (("test_bash.sh", "BASH_CASE:two"),
+                             ("test_posix.sh", "POSIX_CASE:ran")):
+            if output.count(marker) != int(name in expected):
+                raise AssertionError((label, name, "wrong interpreter or missing execution", output))
+        if "syntax error" in output.lower():
+            raise AssertionError((label, "diagnostic rerun hid the assertion", output))
+        print("PASS diagnostic workflow:", label)
+PY
+	ok "CI diagnostics rerun each failed test with its declared interpreter"
+else
+	bad "CI diagnostics did not execute the failed test with its interpreter"
+fi
+
 echo "RESULT: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
