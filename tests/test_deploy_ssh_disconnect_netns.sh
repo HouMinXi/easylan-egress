@@ -376,6 +376,7 @@ try:
         HOME=str(cli_home),
         SSH_CMD=str(ssh_wrap),
         SCP_CMD=str(scp_wrap),
+        KEEP_CMD="printf '%s\\n' /usr/ /etc/",
         N100="192.168.100.1",
         REMOTE_ROOT=str(rroot),
         PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",

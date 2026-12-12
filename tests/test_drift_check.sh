@@ -98,5 +98,15 @@ else
 	bad "an unreachable box returned rc=$rc"
 fi
 
+for opt in --mode --remote; do
+	rc=0
+	SSH_CMD="$TMP/bin/ssh_fail" bash "$CHECK" "$opt" >"$TMP/out" 2>&1 || rc=$?
+	if [ "$rc" -eq 2 ] && grep -Fxq "FATAL: $opt requires an argument" "$TMP/out"; then
+		ok "$opt needs a value, not a drift verdict"
+	else
+		bad "$opt without a value: rc=$rc"
+	fi
+done
+
 echo "RESULT: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

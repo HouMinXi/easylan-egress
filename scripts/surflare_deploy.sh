@@ -33,7 +33,6 @@ _BUNDLE_DESTS=()
 _BUNDLE_MODES=()
 _RELEASE_ID=""
 _LOCAL_TGZ=""
-_REMOTE_STAGE_TGZ=""
 _REMOTE_STAGE_DIR=""
 _REMOTE_BACKUP_DIR=""
 
@@ -87,6 +86,8 @@ Usage: surflare_deploy.sh [--mode rule|global] [--all] [--no-restart] [--force]
                           [--confirm-timeout SECS]
 Installs the versioned router bundle from scripts/installed-files.list.
 Single bare file arguments are rejected so version-coupled scripts never skew.
+After INSTALL_STATUS=COMMITTED, exits 0, 5 and 6 mean the upgrade keep
+rules cover the full manifest, miss files, or could not be checked.
 EOF
 }
 
@@ -143,7 +144,7 @@ _rb_lock_acquire_sh() {
 		_done_guard="if [ -f \"\${BAK}/ROLLED_BACK\" ]; then
     echo \"WARN: deadman already rolled back \${REL}\" >&2
     rm -f \"\${R}/run/surflare_restarting\" 2>/dev/null || true
-    rm -rf \"\$STAGE\" \"\$TGZ\"
+    rm -rf \"\$STAGE\"
     [ \"\${_v_locked:-0}\" -eq 1 ] && rm -rf \"\$LOCK_DIR\" 2>/dev/null || true
     _v_locked=0
     echo \"${_rb_ok_pfx}:\${REL}\"
@@ -660,7 +661,7 @@ _rb_lock_commit_sh() {
 if [ -f "\${BAK}/ROLLED_BACK" ]; then
     echo "WARN: deadman already rolled back \${REL}" >&2
     rm -f "\${R}/run/surflare_restarting" 2>/dev/null || true
-    rm -rf "\$STAGE" "\$TGZ"
+    rm -rf "\$STAGE"
     [ "\${_v_locked:-0}" -eq 1 ] && rm -rf "\$LOCK_DIR" 2>/dev/null || true
     _v_locked=0
     echo "${_rb_ok_pfx}:\${REL}"
@@ -668,7 +669,7 @@ if [ -f "\${BAK}/ROLLED_BACK" ]; then
 fi
 : > "\${BAK}/COMMITTED"
 rm -f "\${R}/run/surflare_deploy.pending"
-rm -rf "\$STAGE" "\$TGZ"
+rm -rf "\$STAGE"
 rm -rf "\$LOCK_DIR" 2>/dev/null || true
 _v_locked=0
 COMMEOF
@@ -694,7 +695,7 @@ if ${_call} && [ -f "\${BAK}/ROLLED_BACK" ]; then
 else
     echo "${_fail_tag}:\${REL}"
 fi
-rm -rf "\$STAGE" "\$TGZ"
+rm -rf "\$STAGE"
 exit 1
 RBEOF
 }
@@ -973,7 +974,10 @@ _build_bundle_archive() {
 	fi
 	local _bundle_hash
 	_bundle_hash="$(sha256sum "$_manifest" | cut -d' ' -f1 | cut -c1-8)"
-	_RELEASE_ID="$(date -u +%Y%m%dT%H%M%SZ)-${_short_sha}-${_bundle_hash}"
+	# Distinguish immediate retries without exposing the local temporary path.
+	local _attempt
+	_attempt=$(printf '%s' "$_work" | sha256sum | cut -c1-12)
+	_RELEASE_ID="$(date -u +%Y%m%dT%H%M%SZ)-${_short_sha}-${_bundle_hash}-${_attempt}"
 
 	cat >"${_pkg}/VERSION" <<VEOF
 RELEASE_ID=${_RELEASE_ID}
@@ -987,25 +991,43 @@ VEOF
 	_LOCAL_TGZ="${_work}/bundle.tar.gz"
 	tar -C "$_pkg" -czf "$_LOCAL_TGZ" .
 
-	_REMOTE_STAGE_TGZ="${REMOTE_ROOT}/tmp/surflare-bundle-${_RELEASE_ID}.tar.gz"
-	_REMOTE_STAGE_DIR="${REMOTE_ROOT}/tmp/surflare-stage-${_RELEASE_ID}"
 	_REMOTE_BACKUP_DIR="${REMOTE_ROOT}/etc/surflare/rollback-${_RELEASE_ID}"
 }
 
+# Only remove an uncommitted snapshot that belongs to this upload. Two
+# attempts can have the same release timestamp and bundle hash.
+_discard_upload() {
+	"$SSH_CMD" -n "$N100" "STAGE='$_REMOTE_STAGE_DIR'; BAK='$_REMOTE_BACKUP_DIR'
+set -e
+if [ ! -L \"\$BAK\" ] && [ ! -f \"\$BAK/COMMITTED\" ] &&
+   [ -f \"\$BAK/STAGED_ONLY\" ] && [ \"\$(cat \"\$BAK/STAGED_ONLY\")\" = \"\$STAGE\" ]; then
+    rm -rf \"\$BAK\"
+fi
+rm -rf \"\$STAGE\"" </dev/null ||
+		echo "WARN: could not clean up the staged upload $_REMOTE_STAGE_DIR" >&2
+}
+
 _stage_remote_bundle() {
-	local _release_id="$_RELEASE_ID"
-	local _remote_stage_tgz="$_REMOTE_STAGE_TGZ"
-	local _remote_stage_dir="$_REMOTE_STAGE_DIR"
+	local _release_id="$_RELEASE_ID" _remote_stage_dir _remote_stage_tgz
+	local _prefix="${REMOTE_ROOT}/tmp/surflare-stage-"
 	local _remote_backup_dir="$_REMOTE_BACKUP_DIR"
 
 	echo "Staging bundle ${_release_id} on ${N100}..."
-	"$SSH_CMD" -n "$N100" "mkdir -p '${REMOTE_ROOT}/tmp'" || {
-		echo "FATAL: failed to prepare remote tmp directory" >&2
+	if ! _remote_stage_dir=$("$SSH_CMD" -n "$N100" "mkdir -p '${REMOTE_ROOT}/tmp' && umask 077 && mktemp -d '${_prefix}XXXXXX'"); then
+		echo "FATAL: could not create a private remote upload directory" >&2
 		exit 1
-	}
+	fi
+	# Only a single mktemp pathname is safe to reuse for SCP or cleanup.
+	if [[ $_remote_stage_dir != "$_prefix"* || ! ${_remote_stage_dir#"$_prefix"} =~ ^[a-zA-Z0-9]{6}$ ]]; then
+		echo "FATAL: unexpected reply when allocating the remote upload directory" >&2
+		exit 1
+	fi
+	_REMOTE_STAGE_DIR=$_remote_stage_dir
+	_remote_stage_tgz="${_remote_stage_dir}/bundle.tar.gz"
 
 	# Feed scp /dev/null so its underlying ssh cannot drain caller's stdin.
 	if ! "$SCP_CMD" "$_LOCAL_TGZ" "${N100}:${_remote_stage_tgz}" </dev/null; then
+		_discard_upload
 		echo "FATAL: scp failed" >&2
 		exit 1
 	fi
@@ -1031,33 +1053,41 @@ if [ -f \"\${R}/run/surflare_deploy.pending\" ]; then
         [ \"\$NO_RESTART\" -eq 1 ] && _pend_flags='--deadman --no-restart'
         REMOTE_ROOT=\"\$R\" sh \"\${R}/etc/surflare/rollback-\${_pend}/rollback.sh\" \$_pend_flags || {
             echo \"FATAL: failed recovering previous pending deploy \$_pend\" >&2
-            rm -rf \"\$STAGE\" \"\$TGZ\"
+            rm -rf \"\$STAGE\"
             exit 2
         }
         rm -f \"\${R}/run/surflare_deploy.pending\" 2>/dev/null || true
     fi
 fi
-mkdir -p \"\$STAGE\" \"\$BAK/prev\"
-chmod 755 \"\$STAGE\" \"\$BAK\" \"\$BAK/prev\"
+if [ ! -d \"\$STAGE\" ] || [ -L \"\$STAGE\" ] ||
+   [ \"\$(stat -c '%u:%a' \"\$STAGE\")\" != \"\$(id -u):700\" ]; then
+    echo 'FATAL: unsafe upload directory' >&2
+    exit 1
+fi
+mkdir \"\$STAGE/unpacked\"
 for _so in \"\${R}\"/etc/surflare/rollback-*/STAGED_ONLY; do
     [ -f \"\$_so\" ] || continue
     _so_d=\$(dirname \"\$_so\")
     [ \"\$_so_d\" = \"\$BAK\" ] && continue
     rm -rf \"\$_so_d\" 2>/dev/null || true
 done
-tar -xzf \"\$TGZ\" -C \"\$STAGE\"
+tar -xzf \"\$TGZ\" -C \"\$STAGE/unpacked\"
 while IFS='	' read -r rel dest mode sha md5; do
     [ -n \"\$rel\" ] || continue
-    f=\"\${STAGE}/payload/\${rel}\"
+    f=\"\${STAGE}/unpacked/payload/\${rel}\"
     [ -f \"\$f\" ] || { echo \"FATAL: missing staged file \$rel\" >&2; exit 2; }
     got=\$(sha256sum \"\$f\" | cut -d' ' -f1)
-    [ \"\$got\" = \"\$sha\" ] || { echo \"FATAL: checksum mismatch for \$rel\" >&2; rm -rf \"\$STAGE\" \"\$TGZ\"; exit 2; }
-done < \"\${STAGE}/MANIFEST.tsv\"
-cp \"\${STAGE}/rollback.sh\" \"\${BAK}/rollback.sh\"
-cp \"\${STAGE}/deadman.sh\" \"\${BAK}/deadman.sh\"
+    [ \"\$got\" = \"\$sha\" ] || { echo \"FATAL: checksum mismatch for \$rel\" >&2; rm -rf \"\$STAGE\"; exit 2; }
+done < \"\${STAGE}/unpacked/MANIFEST.tsv\"
+# Never overwrite a previous backup, even on an immediate retry.
+mkdir \"\$BAK\"
+printf '%s\n' \"\$STAGE\" > \"\${BAK}/STAGED_ONLY\"
+mkdir \"\$BAK/prev\"
+cp \"\${STAGE}/unpacked/rollback.sh\" \"\${BAK}/rollback.sh\"
+cp \"\${STAGE}/unpacked/deadman.sh\" \"\${BAK}/deadman.sh\"
 chmod 755 \"\${BAK}/rollback.sh\" \"\${BAK}/deadman.sh\"
-cp \"\${STAGE}/VERSION\" \"\${BAK}/VERSION\"
-cp \"\${STAGE}/MANIFEST.tsv\" \"\${BAK}/MANIFEST.tsv\"
+cp \"\${STAGE}/unpacked/VERSION\" \"\${BAK}/VERSION\"
+cp \"\${STAGE}/unpacked/MANIFEST.tsv\" \"\${BAK}/MANIFEST.tsv\"
 chmod 644 \"\${BAK}/VERSION\" \"\${BAK}/MANIFEST.tsv\"
 : > \"\${BAK}/BACKUP_MANIFEST.tsv\"
 chmod 644 \"\${BAK}/BACKUP_MANIFEST.tsv\"
@@ -1094,7 +1124,7 @@ while IFS='	' read -r rel dest mode sha md5; do
     else
         printf '0\t%s\t%s\t0\t\n' \"\$mode\" \"\$dest\" >> \"\${BAK}/BACKUP_MANIFEST.tsv\"
     fi
-done < \"\${STAGE}/MANIFEST.tsv\"
+done < \"\${STAGE}/unpacked/MANIFEST.tsv\"
 if [ -f \"\${R}/etc/surflare/bundle-version\" ]; then
     cp \"\${R}/etc/surflare/bundle-version\" \"\${BAK}/prev_bundle_version\"
     chmod 644 \"\${BAK}/prev_bundle_version\"
@@ -1102,11 +1132,11 @@ else
     : > \"\${BAK}/had_no_bundle_version\"
     chmod 644 \"\${BAK}/had_no_bundle_version\"
 fi
-: > \"\${BAK}/STAGED_ONLY\"
-chmod 644 \"\${BAK}/STAGED_ONLY\"
 echo \"STAGED_OK:\$REL\"
 " || _stage_rc=$?
 	if [ "$_stage_rc" -ne 0 ]; then
+		_discard_upload
+		# The no-restart guard already named the unpinned process.
 		if [ "$_stage_rc" -eq 4 ]; then
 			exit 1
 		fi
@@ -1115,14 +1145,12 @@ echo \"STAGED_OK:\$REL\"
 	fi
 
 	echo "Staged ${_release_id}. Watchdog diff preview (first 50 lines):"
-	"$SSH_CMD" -n "$N100" "diff -u '${_remote_backup_dir}/prev/usr/local/sbin/surflare_watchdog.sh' '${_remote_stage_dir}/payload/usr/local/sbin/surflare_watchdog.sh' 2>/dev/null | head -50" || true
+	"$SSH_CMD" -n "$N100" "diff -u '${_remote_backup_dir}/prev/usr/local/sbin/surflare_watchdog.sh' '${_remote_stage_dir}/unpacked/payload/usr/local/sbin/surflare_watchdog.sh' 2>/dev/null | head -50" || true
 }
 
 _cleanup_staged_abort() {
-	local _sig_rc="$1"
-	"$SSH_CMD" -n "$N100" "rm -rf '${_REMOTE_STAGE_DIR}' '${_REMOTE_STAGE_TGZ}' '${_REMOTE_BACKUP_DIR}'" </dev/null >/dev/null 2>&1 || true
-	rm -rf "${_DEPLOY_WORK:-}" >/dev/null 2>&1 || true
-	exit "$_sig_rc"
+	_discard_upload
+	exit "$1"
 }
 
 _confirm_install_or_abort() {
@@ -1135,8 +1163,7 @@ _confirm_install_or_abort() {
 		trap - HUP INT TERM
 		if [ "${_confirm,,}" != "y" ]; then
 			echo "Aborted by user."
-			"$SSH_CMD" -n "$N100" "rm -rf '${_REMOTE_STAGE_DIR}' '${_REMOTE_STAGE_TGZ}' '${_REMOTE_BACKUP_DIR}'" </dev/null >/dev/null 2>&1 || true
-			exit 0
+			_cleanup_staged_abort 0
 		fi
 	fi
 }
@@ -1145,7 +1172,6 @@ _apply_remote_bundle() {
 	local _work="$_DEPLOY_WORK"
 	local _release_id="$_RELEASE_ID"
 	local _remote_stage_dir="$_REMOTE_STAGE_DIR"
-	local _remote_stage_tgz="$_REMOTE_STAGE_TGZ"
 	local _remote_backup_dir="$_REMOTE_BACKUP_DIR"
 
 	# Arm detached deadman timer, build immutable versioned release directory,
@@ -1162,7 +1188,7 @@ _apply_remote_bundle() {
 	echo "Installing bundle ${_release_id} (deadman=${DEPLOY_CONFIRM_TIMEOUT}s)..."
 	local _apply_rc=0
 	local _install_cmd
-	_install_cmd="R='$REMOTE_ROOT'; STAGE='$_remote_stage_dir'; TGZ='$_remote_stage_tgz'; BAK='$_remote_backup_dir'; REL='$_release_id'; TIMEOUT='$DEPLOY_CONFIRM_TIMEOUT'; NO_RESTART='$NO_RESTART'
+	_install_cmd="R='$REMOTE_ROOT'; STAGE='$_remote_stage_dir'; BAK='$_remote_backup_dir'; REL='$_release_id'; TIMEOUT='$DEPLOY_CONFIRM_TIMEOUT'; NO_RESTART='$NO_RESTART'
 set -u
 umask 022
 _v_locked=0
@@ -1221,7 +1247,7 @@ swap_all() {
     fi
     while IFS='	' read -r rel dest mode sha md5; do
         [ -n \"\$rel\" ] || continue
-        src=\"\${STAGE}/payload/\${rel}\"
+        src=\"\${STAGE}/unpacked/payload/\${rel}\"
         rdst=\"\${REL_DIR}/\${rel}\"
         mkdir -p \"\$(dirname \"\$rdst\")\" || return 1
         chmod 755 \"\$(dirname \"\$rdst\")\" 2>/dev/null || true
@@ -1229,7 +1255,7 @@ swap_all() {
         cp \"\$src\" \"\$rdst\" && chmod \"\$mode\" \"\$rdst\" || return 1
         got=\$(sha256sum \"\$rdst\" | cut -d' ' -f1)
         [ \"\$got\" = \"\$sha\" ] || return 1
-    done < \"\${STAGE}/MANIFEST.tsv\"
+    done < \"\${STAGE}/unpacked/MANIFEST.tsv\"
     rm -f \"\${REL_DIR}/.bundle-release\" 2>/dev/null || true
     printf '%s\n' \"\$REL\" > \"\${REL_DIR}/.bundle-release\" && chmod 644 \"\${REL_DIR}/.bundle-release\" || return 1
 
@@ -1245,7 +1271,7 @@ ${_rb_enter_ind}
         [ -e \"\${R}/etc/surflare/current/\${rel}\" ] || continue
         _link_manifest_target \"\$rel\" \"\$dest\" || return 1
         printf '%s\n' \"\$rel\" >> \"\${STAGE}/prelinked\"
-    done < \"\${STAGE}/MANIFEST.tsv\"
+    done < \"\${STAGE}/unpacked/MANIFEST.tsv\"
 
     if [ \"\$NO_RESTART\" -eq 0 ] && [ -x \"\${R}/etc/init.d/surflare-watchdog\" ]; then
 ${_stop_wd_sh}
@@ -1257,7 +1283,7 @@ ${_stop_wd_sh}
         [ -n \"\$rel\" ] || continue
         grep -qxF \"\$rel\" \"\${STAGE}/prelinked\" 2>/dev/null && continue
         _link_manifest_target \"\$rel\" \"\$dest\" || return 1
-    done < \"\${STAGE}/MANIFEST.tsv\"
+    done < \"\${STAGE}/unpacked/MANIFEST.tsv\"
 
     while IFS='	' read -r rel dest mode sha md5; do
         [ -n \"\$rel\" ] || continue
@@ -1269,7 +1295,7 @@ ${_stop_wd_sh}
         if [ -n \"\$_chk_m\" ] && [ \"\$_chk_m\" != \"\${mode#0}\" ]; then
             return 1
         fi
-    done < \"\${STAGE}/MANIFEST.tsv\"
+    done < \"\${STAGE}/unpacked/MANIFEST.tsv\"
 
     _bv_tmp=\"\${R}/etc/surflare/bundle-version.new.\$\$\"
     printf '%s\n' \"\$REL\" > \"\$_bv_tmp\" && chmod 644 \"\$_bv_tmp\" && mv -f \"\$_bv_tmp\" \"\${R}/etc/surflare/bundle-version\" || {
@@ -1311,47 +1337,18 @@ echo \"APPLY_OK:\$REL\"
 	# past. The script now travels as a file and the session only carries its path,
 	# so a long install cannot be silently refused.
 	#
-	# apply.out is emptied first and a failed copy is reported as its own outcome:
-	# otherwise the script reads a file that was never written (and, under `set -e`,
-	# dies at `cat` before it can say so), or a copy that failed leaves an old script
-	# on the box and the next run executes the previous version while reporting success.
-	# A bare truncation would abort the whole script under `set -e` if the work
-	# directory became unwritable (ENOSPC, read-only remount), which is the silent
-	# death the comment above is about; classify it instead.
-	# `:` is a special builtin: a redirection failure on it makes a POSIX shell exit
-	# outright, so `if !` cannot classify it under dash. printf is a regular builtin and
-	# truncates the same way, and the stderr suppressor comes first so a failed open
-	# prints nothing.
-	if ! printf '' 2>/dev/null >"${_work}/apply.out"; then
+	# Classify local failures before invoking the installer. After dispatch a
+	# lost reply may mean a live install: never delete its rollback snapshot.
+	if ! printf '' 2>/dev/null >"${_work}/apply.out" ||
+		! printf '%s\n' "$_install_cmd" >"${_work}/remote-install.sh" ||
+		! "$SCP_CMD" "${_work}/remote-install.sh" "${N100}:${_remote_stage_dir}/remote-install.sh" </dev/null; then
 		echo "APPLY_PUSH_FAILED:${_release_id}" >&2
-		echo "the install script could not be prepared: ${_work}/apply.out is not writable" >&2
-		echo "NOTHING RAN: nothing was sent to ${N100}, so the box is untouched (bundle=${_release_id}, backup=${_remote_backup_dir})" >&2
-		exit 4
+		echo "NOTHING RAN: the installer could not be prepared or copied to ${N100} (bundle=${_release_id})" >&2
+		_cleanup_staged_abort 4
 	fi
-	rm -f "${_work}/remote-install.sh"
-	if ! printf '%s\n' "$_install_cmd" >"${_work}/remote-install.sh"; then
-		echo "APPLY_PUSH_FAILED:${_release_id}" >"${_work}/apply.out"
-		echo "the install script could not be written locally" >>"${_work}/apply.out"
-		_apply_rc=4
-	elif ! "$SCP_CMD" "${_work}/remote-install.sh" "${N100}:${_remote_stage_dir}/remote-install.sh" </dev/null 2>>"${_work}/apply.out"; then
-		# Append: the scp below writes its stderr here, and truncating would throw away
-		# the only copy of why the copy failed (auth, routing, no sftp-server).
-		echo "APPLY_PUSH_FAILED:${_release_id}" >>"${_work}/apply.out"
-		echo "the install script could not be copied to ${N100}" >>"${_work}/apply.out"
-		_apply_rc=4
-	elif "$SSH_CMD" -n "$N100" "sh '${_remote_stage_dir}/remote-install.sh'" >"${_work}/apply.out"; then
-		_apply_rc=0
-	else
-		_apply_rc=$?
-	fi
-	# `set -e` would end the script here if the file were missing, before the
-	# classification below could report what happened.
+	"$SSH_CMD" -n "$N100" "sh '${_remote_stage_dir}/remote-install.sh'" >"${_work}/apply.out" || _apply_rc=$?
 	cat "${_work}/apply.out" 2>/dev/null || true
 
-	if [ "$_apply_rc" -eq 4 ] && grep -q "^APPLY_PUSH_FAILED:${_release_id}$" "${_work}/apply.out"; then
-		echo "NOTHING RAN: the install script never reached ${N100}, so the box is untouched (bundle=${_release_id}, backup=${_remote_backup_dir})" >&2
-		exit 4
-	fi
 	if [ "$_apply_rc" -ne 0 ]; then
 		if grep -q "^APPLY_ROLLBACK_OK:${_release_id}$" "${_work}/apply.out"; then
 			echo "ROLLBACK VERIFIED: remote install step failed; previous release restored from ${_remote_backup_dir}" >&2
@@ -1370,9 +1367,9 @@ echo \"APPLY_OK:\$REL\"
 			echo "UNKNOWN OUTCOME: --no-restart install exited cleanly without confirmation marker (bundle=${_release_id}, backup=${_remote_backup_dir})" >&2
 			exit 3
 		fi
-		echo "Deploy complete (--no-restart). Bundle ${_release_id} verified on ${N100}, backup in ${_remote_backup_dir}."
+		echo "Installed without restarting. Bundle ${_release_id} verified on ${N100}, backup in ${_remote_backup_dir}."
 		echo "To restart manually:  ssh $N100 /etc/init.d/surflare-watchdog restart"
-		exit 0
+		return 0
 	fi
 	if ! grep -q "^APPLY_OK:${_release_id}$" "${_work}/apply.out"; then
 		echo "UNKNOWN OUTCOME: remote install exited cleanly without APPLY_OK marker (bundle=${_release_id}, backup=${_remote_backup_dir})" >&2
@@ -1384,7 +1381,6 @@ _verify_remote_bundle() {
 	local _work="$_DEPLOY_WORK"
 	local _release_id="$_RELEASE_ID"
 	local _remote_stage_dir="$_REMOTE_STAGE_DIR"
-	local _remote_stage_tgz="$_REMOTE_STAGE_TGZ"
 	local _remote_backup_dir="$_REMOTE_BACKUP_DIR"
 
 	echo "Waiting ${DEPLOY_WAIT}s for crash and health check..."
@@ -1397,7 +1393,7 @@ _verify_remote_bundle() {
 	_rb_commit_verify=$(_rb_lock_commit_sh verify)
 	_rb_fail_verify=$(_rb_unlock_and_rollback_sh verify "    ")
 	local _verify_rc=0
-	if "$SSH_CMD" -n "$N100" "R='$REMOTE_ROOT'; STAGE='$_remote_stage_dir'; TGZ='$_remote_stage_tgz'; BAK='$_remote_backup_dir'; REL='$_release_id'
+	if "$SSH_CMD" -n "$N100" "R='$REMOTE_ROOT'; STAGE='$_remote_stage_dir'; BAK='$_remote_backup_dir'; REL='$_release_id'
 set -u
 umask 022
 ${_rb_enter_verify}
@@ -1468,28 +1464,44 @@ echo \"VERIFIED_COMMITTED:\$REL\"
 		fi
 	fi
 
-	echo "Deploy OK -- bundle ${_release_id} committed and watchdog running (PID file verified)"
-}
-
-_check_box_tool() { # $1 = tool, $2 = what a mismatch means
-	# `out` needs its own assignment: `local out rc=0` leaves `out` unset, and under
-	# `set -u` the `[ -z "$out" ]` below then aborts a deploy that succeeded.
-	local out="" rc=0
-	"$(dirname "$0")/$1" --remote "$N100" --mode "$DEPLOY_MODE" >/dev/null 2>&1 || rc=$?
-	case $rc in
-	0) ;;
-	2) out="could not check: $2" ;;
-	126 | 127) out="$1 is missing or not executable; nothing was checked" ;;
-	*) out="$2; run $(dirname "$0")/$1 --remote $N100" ;;
-	esac
-	[ -z "$out" ] || echo "WARN: $out"
+	echo "Bundle ${_release_id} committed and watchdog running (PID file verified)"
 }
 
 _run_post_deploy_audits() {
-	if [ -z "$REMOTE_ROOT" ]; then
-		_check_box_tool surflare_drift_check.sh "other installed files differ from this tree"
-		_check_box_tool surflare_upgrade_audit.sh "some installed files would not survive a firmware upgrade"
+	local tools drift_rc=0 rc=0
+	tools=$(dirname "${BASH_SOURCE[0]}")
+	local -x DEPLOY_REPO="$DEPLOY_REPO" SSH_CMD="$SSH_CMD"
+	local -a target=(--remote "$N100" --mode "$DEPLOY_MODE")
+	# As before, drift is advisory and runs only after a restart on the router.
+	if [ -z "$REMOTE_ROOT" ] && [ "$NO_RESTART" -eq 0 ]; then
+		"$tools/surflare_drift_check.sh" "${target[@]}" >/dev/null 2>&1 || drift_rc=$?
+		case $drift_rc in
+		0) ;;
+		1) echo "WARN: other installed files differ from this tree; run $tools/surflare_drift_check.sh --remote $N100" ;;
+		126 | 127) echo "WARN: surflare_drift_check.sh is missing or not executable; nothing was checked" ;;
+		*) echo "WARN: could not check installed files for drift" ;;
+		esac
 	fi
+	# The remote transaction is committed. Retention failures must not roll it back.
+	"$tools/surflare_upgrade_audit.sh" "${target[@]}" || rc=$?
+	if [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ]; then
+		echo "WARN: $tools/surflare_upgrade_audit.sh is missing or not executable" >&2
+	fi
+	case $rc in
+	0)
+		echo 'UPGRADE_RETENTION=PASS'
+		echo 'Deploy OK'
+		return 0
+		;;
+	1)
+		echo 'UPGRADE_RETENTION=MISSING'
+		return 5
+		;;
+	*)
+		echo 'UPGRADE_RETENTION=UNKNOWN'
+		return 6
+		;;
+	esac
 }
 
 main() {
@@ -1501,10 +1513,11 @@ main() {
 	_stage_remote_bundle
 	_confirm_install_or_abort
 	_apply_remote_bundle
-	_verify_remote_bundle
+	if [ "$NO_RESTART" -eq 0 ]; then
+		_verify_remote_bundle
+	fi
+	echo 'INSTALL_STATUS=COMMITTED'
 	_run_post_deploy_audits
-	rm -rf "$_DEPLOY_WORK"
-	_DEPLOY_WORK=""
 }
 
 # Sourceable for tests: main runs only when executed, not when sourced.

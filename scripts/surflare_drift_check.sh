@@ -18,6 +18,10 @@ MODE="${MODE:-rule}"
 SSH_CMD="${SSH_CMD:-ssh}"
 
 while [ $# -gt 0 ]; do
+	if [ -z "${2:-}" ]; then
+		echo "FATAL: $1 requires an argument" >&2
+		exit 2
+	fi
 	case "$1" in
 	--remote) REMOTE="$2"; shift 2 ;;
 	--mode) MODE="$2"; shift 2 ;;
@@ -25,9 +29,7 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
-REPO=$(cd "$(dirname "$0")/.." && pwd)
-cd "$REPO" || exit 2
-
+REPO=${DEPLOY_REPO:-$(cd "$(dirname "$0")/.." && pwd)} || exit 2
 LIST="$REPO/scripts/installed-files.list"
 [ -f "$LIST" ] || { echo "FATAL: $LIST missing" >&2; exit 2; }
 pairs=$(grep -v "^#" "$LIST" | grep -v "^$" | sed "s|@MODE@|$MODE|")
@@ -40,12 +42,20 @@ done <<EOF
 $pairs
 EOF
 
-# shellcheck disable=SC2086  # the list is built above, one path per word
+# Prefer a single executable (including paths with spaces). Preserve the
+# standalone interface for callers passing ssh with options.
+if [ -x "$SSH_CMD" ]; then
+	set -- "$SSH_CMD"
+else
+	set -f
+	# shellcheck disable=SC2086
+	set -- $SSH_CMD
+fi
 # The exit status is not the answer: busybox and GNU md5sum both print the
 # checksums they could read and exit 1 when one path is absent.  Keeping the
 # output is what lets a missing file become MISSING-ON-BOX instead of a tool
 # failure, which is the case a half-finished scp actually produces.
-remote_raw=$($SSH_CMD -n "$REMOTE" "md5sum $remotes" 2>/dev/null)
+remote_raw=$("$@" -n "$REMOTE" "md5sum $remotes" 2>/dev/null)
 if [ -z "$remote_raw" ]; then
 	echo "FATAL: could not read checksums from $REMOTE" >&2
 	exit 2
@@ -57,12 +67,12 @@ while IFS= read -r p; do
 	local_path=${p%%:*}
 	remote_path=${p#*:}
 	remote_path=${remote_path%%:*}
-	if [ ! -f "$local_path" ]; then
+	if [ ! -f "$REPO/$local_path" ]; then
 		printf '%-46s %s\n' "$local_path" "ABSENT-IN-TREE"
 		drift=$((drift + 1))
 		continue
 	fi
-	local_md5=$(md5sum "$local_path" | cut -d' ' -f1)
+	local_md5=$(md5sum -- "$REPO/$local_path" | cut -d' ' -f1)
 	remote_md5=$(printf '%s\n' "$remote_raw" | awk -v f="$remote_path" '$NF == f { print $1; exit }')
 	if [ -z "$remote_md5" ]; then
 		printf '%-46s %s\n' "$remote_path" "MISSING-ON-BOX"
