@@ -37,7 +37,7 @@
 31	scripts/surflare_drop_init_backups.sh
 53	scripts/surflare_reinstall_router.sh
 2	scripts/surflare_rps_assert.sh
-30	scripts/surflare_upgrade_audit.sh
+24	scripts/surflare_upgrade_audit.sh
 29	scripts/test-diagnosis.sh
 51	scripts/tui-supervisor.sh
 30	scripts/update-cn-domains.sh

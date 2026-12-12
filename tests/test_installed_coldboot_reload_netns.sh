@@ -253,6 +253,7 @@ restart() {
         SSH_CMD=str(ssh_shim),
         SCP_CMD=str(scp_shim),
         N100="localbox",
+        KEEP_CMD="printf '%s\\n' /usr/ /etc/",
         REMOTE_ROOT="",
         DEPLOY_WAIT="1",
         DEPLOY_CONFIRM_TIMEOUT="10",

@@ -12,41 +12,97 @@
 # it.
 #
 # Usage: surflare_upgrade_audit.sh [--remote HOST] [--mode rule|global]
-# Exit: 0 everything is kept, 1 something would be lost, 2 could not ask.
+# Exit: 0 all paths covered, 1 missing paths, 2 incomplete check.
 set -u
 
 REMOTE="${REMOTE:-root@192.168.100.1}"
 MODE="${MODE:-rule}"
 SSH_CMD="${SSH_CMD:-ssh}"
-KEEP_CMD="${KEEP_CMD:-cat /etc/sysupgrade.conf /lib/upgrade/keep.d/* 2>/dev/null}"
+# Missing optional sources are normal. Never hide an error reading a source
+# that exists. Separate adjacent files even if one lacks a final newline.
+if [ -z "${KEEP_CMD:-}" ]; then
+	case "${REMOTE_ROOT:-}" in
+	*[\'\"[:space:]]*)
+		echo 'FATAL: invalid REMOTE_ROOT' >&2
+		exit 2
+		;;
+	esac
+	KEEP_CMD=$(
+		cat <<'REMOTE_READ'
+read_rules() {
+    [ -f "$1" ] && cat "$1" && echo || exit 1
+}
+conf="$root/etc/sysupgrade.conf"
+dir="$root/lib/upgrade/keep.d"
+if [ -e "$conf" ] || [ -L "$conf" ]; then
+    read_rules "$conf"
+fi
+if [ -e "$dir" ] || [ -L "$dir" ]; then
+    [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] || exit 1
+    for file in "$dir"/*; do
+        if [ "$file" = "$dir/*" ] && [ ! -e "$file" ] && [ ! -L "$file" ]; then
+            continue
+        fi
+        read_rules "$file"
+    done
+fi
+REMOTE_READ
+	) || exit 2
+	# Read the selected filesystem's rules, whose entries are root-relative.
+	KEEP_CMD="root='${REMOTE_ROOT:-}'; $KEEP_CMD"
+fi
 
 while [ $# -gt 0 ]; do
+	if [ -z "${2:-}" ]; then
+		echo "FATAL: $1 requires an argument" >&2
+		exit 2
+	fi
 	case "$1" in
 	--remote) REMOTE="$2"; shift 2 ;;
 	--mode) MODE="$2"; shift 2 ;;
 	*) echo "usage: $0 [--remote HOST] [--mode rule|global]" >&2; exit 2 ;;
 	esac
 done
+case "$MODE" in
+rule | global) ;;
+*)
+	echo "FATAL: invalid mode: $MODE" >&2
+	exit 2
+	;;
+esac
 
-REPO=$(cd "$(dirname "$0")/.." && pwd)
+REPO=${DEPLOY_REPO:-$(cd "$(dirname "$0")/.." && pwd)} || exit 2
 LIST="$REPO/scripts/installed-files.list"
 [ -f "$LIST" ] || { echo "FATAL: $LIST missing" >&2; exit 2; }
 
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || exit 2
 TMPLIST="$TMP/pairs"
 trap 'rm -rf "$TMP"' EXIT
 
-# shellcheck disable=SC2086  # a fixed command line, not user input
-$SSH_CMD -n "$REMOTE" "$KEEP_CMD" > "$TMP/keep" 2>/dev/null || true
-if [ ! -s "$TMP/keep" ]; then
+# SSH can emit a plausible keep list before reporting a failed read.
+# Deployment passes one executable. Standalone callers may also specify
+# a command with options. Do not expand globs in that command line.
+if [ -x "$SSH_CMD" ]; then
+	set -- "$SSH_CMD"
+else
+	set -f
+	# shellcheck disable=SC2086
+	set -- $SSH_CMD
+fi
+if ! "$@" -n "$REMOTE" "$KEEP_CMD" >"$TMP/keep" 2>/dev/null ||
+	[ ! -s "$TMP/keep" ]; then
 	echo "FATAL: could not read the keep rules from $REMOTE" >&2
 	exit 2
 fi
-grep -v '^[[:space:]]*#' "$TMP/keep" | grep -v '^[[:space:]]*$' | sed 's/[[:space:]]*$//' > "$TMP/keep.clean"
+if ! sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d; s/[[:space:]]*$//' \
+	"$TMP/keep" >"$TMP/keep.clean" || [ ! -s "$TMP/keep.clean" ]; then
+	echo "FATAL: no readable keep rules from $REMOTE" >&2
+	exit 2
+fi
 
 covered() {
 	_p=$1
-	while IFS= read -r _e; do
+	while IFS= read -r _e || [ -n "$_e" ]; do
 		case "$_e" in
 		*/)
 			case "$_p" in "$_e"*) return 0 ;; esac
@@ -62,8 +118,12 @@ covered() {
 
 lost=0
 kept=0
-grep -v '^#' "$LIST" | grep -v '^$' | sed "s|@MODE@|$MODE|" > "$TMPLIST" || true
-while IFS= read -r p; do
+if ! sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' -e "s|@MODE@|$MODE|" \
+	"$LIST" >"$TMPLIST" || [ ! -s "$TMPLIST" ]; then
+	echo "FATAL: cannot read a nonempty manifest from $LIST" >&2
+	exit 2
+fi
+while IFS= read -r p || [ -n "$p" ]; do
 	remote_path=${p#*:}
 	remote_path=${remote_path%%:*}
 	if covered "$remote_path"; then

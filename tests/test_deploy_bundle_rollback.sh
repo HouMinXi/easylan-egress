@@ -237,8 +237,8 @@ if [ "${STUB_DISCONNECT_ON_APPLY:-0}" -eq 1 ]; then
 		# and 2 files have been overwritten (before swap finishes or restarts).
 		/bin/sh -c "
 $(sed '/^swap_all()/,$d' "$_pf")
-cp \"\${STAGE}/payload/usr/local/sbin/surflare_watchdog.sh\" \"\${R}/usr/local/sbin/surflare_watchdog.sh\"
-cp \"\${STAGE}/payload/usr/bin/zoro-exit\" \"\${R}/usr/bin/zoro-exit\"
+cp \"\${STAGE}/unpacked/payload/usr/local/sbin/surflare_watchdog.sh\" \"\${R}/usr/local/sbin/surflare_watchdog.sh\"
+cp \"\${STAGE}/unpacked/payload/usr/bin/zoro-exit\" \"\${R}/usr/bin/zoro-exit\"
 exit 255
 "
 		exit $?
@@ -295,6 +295,9 @@ export PID_TRACK_FILE="$TMP/all_daemons.pids"
 export SSH_CMD="$STUB/ssh"
 export SCP_CMD="$STUB/scp"
 export REMOTE_ROOT="$RROOT"
+# All fixture routers retain both manifest roots, including in the injected deploys.
+export KEEP_CMD="printf '%s\\n' /usr/ /etc/"
+cp scripts/surflare_upgrade_audit.sh "$TMP/"
 
 build_repo_pair
 
@@ -612,21 +615,34 @@ else
 	bad "--mode global happy path failed: $(cat "$TMP/out10b2")"
 fi
 
-# 10c. Pre-existing pending deploy recovered automatically before snapshotting prev/
+# 10c. Repeating a disconnected deployment in the same second must not reuse
+# the recovered snapshot. Both installs run the same manifest and clock.
 seed_v0_box
-STUB_DISCONNECT_ON_APPLY=1 DEPLOY_WAIT=1 DEPLOY_CONFIRM_TIMEOUT=20 \
-	bash -c 'printf "y\n" | DEPLOY_REPO="$1" bash "$2"' _ "$V1_REPO" "$DEPLOY" >"$TMP/out10c1" 2>&1 || true
-# Remove deadman sleep so only pending file remains (partial v1 on disk), then re-deploy V1!
-# Stage must recover pending rollback -> clean v0 BEFORE snapshotting prev/!
-if printf 'y\n' | DEPLOY_WAIT=1 DEPLOY_CONFIRM_TIMEOUT=10 DEPLOY_REPO="$V1_REPO" \
-	bash "$DEPLOY" >"$TMP/out10c2" 2>&1; then
-	_new_rel="$(cat "$RROOT/etc/surflare/bundle-version")"
-	_prev_z_sum=$(sha256sum "$RROOT/etc/surflare/rollback-${_new_rel}/prev/usr/bin/zoro-exit" | cut -d' ' -f1)
-	_v0_z_sum=$(sha256sum "$V0_REPO/router/zoro-exit" | cut -d' ' -f1)
-	if [ "$_prev_z_sum" = "$_v0_z_sum" ]; then
-		ok "pre-existing pending deploy is rolled back before snapshotting next prev/ backup"
+mkdir "$TMP/clock"
+printf '#!/bin/sh\necho 20260201T120000Z\n' >"$TMP/clock/date"
+chmod +x "$TMP/clock/date"
+rc10c=0
+printf 'y\n' | PATH="$TMP/clock:$PATH" STUB_DISCONNECT_ON_APPLY=1 DEPLOY_WAIT=1 \
+	DEPLOY_CONFIRM_TIMEOUT=20 DEPLOY_REPO="$V1_REPO" bash "$DEPLOY" >"$TMP/out10c1" 2>&1 || rc10c=$?
+_old_rel=$(cat "$RROOT/run/surflare_deploy.pending" 2>/dev/null)
+_old_backup="$RROOT/etc/surflare/rollback-$_old_rel"
+if [ "$rc10c" -ne 3 ] || [[ $_old_rel != 20260201T120000Z-* ]] ||
+	! cmp -s "$V1_REPO/router/zoro-exit" "$RROOT/usr/bin/zoro-exit" ||
+	! cmp -s "$V0_REPO/router/zoro-exit" "$_old_backup/prev/usr/bin/zoro-exit"; then
+	bad "pending recovery did not start from an interrupted swap: $(cat "$TMP/out10c1")"
+elif printf 'y\n' | PATH="$TMP/clock:$PATH" DEPLOY_WAIT=1 DEPLOY_CONFIRM_TIMEOUT=10 \
+	DEPLOY_REPO="$V1_REPO" bash "$DEPLOY" >"$TMP/out10c2" 2>&1; then
+	_new_rel=$(cat "$RROOT/etc/surflare/bundle-version")
+	_new_backup="$RROOT/etc/surflare/rollback-$_new_rel"
+	if [[ $_new_rel == 20260201T120000Z-* && $_new_rel != "$_old_rel" ]] &&
+		[ -f "$_old_backup/ROLLED_BACK" ] && [ -f "$_new_backup/COMMITTED" ] &&
+		[ ! -e "$RROOT/run/surflare_deploy.pending" ] &&
+		cmp -s "$_old_backup/prev/usr/bin/zoro-exit" "$V0_REPO/router/zoro-exit" &&
+		cmp -s "$_new_backup/prev/usr/bin/zoro-exit" "$V0_REPO/router/zoro-exit" &&
+		matches_repo_core "$V1_REPO"; then
+		ok "same-second retry recovers v0 and commits v1 with a separate backup"
 	else
-		bad "pending deploy polluted next prev/ snapshot"
+		bad "pending deploy polluted next prev/ snapshot or lost the recovered backup"
 	fi
 else
 	bad "pending recovery deploy failed: $(cat "$TMP/out10c2")"

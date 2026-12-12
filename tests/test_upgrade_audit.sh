@@ -15,7 +15,8 @@ trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/ssh" <<'EOS'
 #!/bin/bash
-cat "$FAKE_KEEP"
+cat "$FAKE_KEEP" || exit 1
+exit "${FAKE_SSH_EXIT:-0}"
 EOS
 chmod +x "$TMP/bin/ssh"
 printf '#!/bin/bash\nexit 255\n' > "$TMP/bin/ssh_fail"
@@ -62,7 +63,41 @@ else
 	bad "expected the five lost, got rc=$rc and: $lost"
 fi
 
-# A file kept by an exact directory entry must not be counted twice or missed.
+# A successful transfer without any rules cannot establish coverage.
+printf '# no entries\n  \n' >"$TMP/blank"
+rc=$(drive "$TMP/blank")
+if [ "$rc" -eq 2 ] && ! grep -q '^RESULT:' "$TMP/out"; then
+	ok "comments and whitespace alone give no verdict"
+else
+	bad "a keep list without rules returned rc=$rc"
+fi
+
+mkdir -p "$TMP/alt/scripts"
+: >"$TMP/alt/scripts/installed-files.list"
+rc=$(DEPLOY_REPO="$TMP/alt" drive "$TMP/keep-all")
+if [ "$rc" -eq 2 ] && ! grep -q '^RESULT:' "$TMP/out"; then
+	ok "an empty deployment manifest gives no verdict"
+else
+	bad "an empty deployment manifest returned rc=$rc"
+fi
+
+# A last entry without a line terminator still participates in the check.
+printf 'first:/etc/first:644\nlast:/opt/last:644' >"$TMP/alt/scripts/installed-files.list"
+printf '/etc/\n' >"$TMP/short"
+rc=$(DEPLOY_REPO="$TMP/alt" drive "$TMP/short")
+if [ "$rc" -eq 1 ] && grep -Eq '^/opt/last +WOULD-BE-LOST$' "$TMP/out"; then
+	ok "missing final manifest entry is reported without a trailing newline"
+else
+	bad "missed the last manifest entry (rc=$rc)"
+fi
+printf '/opt/last' >>"$TMP/short"
+rc=$(DEPLOY_REPO="$TMP/alt" drive "$TMP/short")
+if [ "$rc" -eq 0 ] && grep -Eq '^/opt/last +kept$' "$TMP/out"; then
+	ok "last keep rule applies without a trailing newline"
+else
+	bad "missed the last keep rule (rc=$rc)"
+fi
+
 : > "$TMP/keep-dir"
 rc=$(drive "$TMP/keep-dir" 2>/dev/null)
 if [ "$rc" -eq 2 ]; then
@@ -76,6 +111,79 @@ if [ "$rc" -eq 2 ]; then
 	ok "an unreachable box cannot report itself as upgrade-safe"
 else
 	bad "an unreachable box returned rc=$rc"
+fi
+
+# A failing read proves neither coverage nor loss, even with plausible output.
+for rules in keep-all keep-old; do
+	rc=$(FAKE_SSH_EXIT=255 drive "$TMP/$rules")
+	if [ "$rc" -eq 2 ] && grep -q '^FATAL: could not read' "$TMP/out" &&
+		! grep -Eq '^RESULT:|WOULD-BE-LOST| kept$' "$TMP/out"; then
+		ok "failed transfer of $rules gives no verdict (rc=$rc)"
+	else
+		bad "failed transfer of $rules returned rc=$rc: $(tail -1 "$TMP/out")"
+	fi
+done
+
+# Run the remote reader unchanged. The transport must receive the selected
+# root in the command, not inherit it from the local test process.
+cat >"$TMP/bin/router" <<'EOS'
+#!/bin/sh
+unset REMOTE_ROOT
+exec /bin/sh -c "$3"
+EOS
+chmod +x "$TMP/bin/router"
+root=$TMP/box
+rules=$root/lib/upgrade/keep.d
+mkdir -p "$root/etc" "$rules"
+check_default() {
+	local rc=0
+	REMOTE_ROOT="$root" SSH_CMD="$TMP/bin/router" KEEP_CMD='' bash "$SUT" --remote fixture >"$TMP/out" 2>&1 || rc=$?
+	if [ "$rc" -eq "$1" ] && { [ "$1" -ne 2 ] || ! grep -Eq '^RESULT:|WOULD-BE-LOST| kept$' "$TMP/out"; } &&
+		{ [ "$1" -eq 2 ] || grep -q '^RESULT:' "$TMP/out"; }; then
+		ok "$2 (rc=$rc)"
+	else
+		bad "$2: expected $1, got $rc: $(tail -1 "$TMP/out")"
+	fi
+}
+check_default 2 'no sources with rules'
+cp "$TMP/keep-all" "$root/etc/sysupgrade.conf"
+check_default 0 'sysupgrade.conf with an empty keep.d'
+rmdir "$rules"
+check_default 0 'sysupgrade.conf without keep.d'
+mkdir "$rules"
+mv "$root/etc/sysupgrade.conf" "$rules/base"
+check_default 0 'package rules without sysupgrade.conf'
+printf '/usr/' >"$root/etc/sysupgrade.conf"
+printf '/etc/' >"$rules/base"
+check_default 0 'separate rule files without final newlines'
+ln -s missing "$rules/broken"
+check_default 2 'a failed source invalidates earlier complete rules'
+
+rc=0
+REMOTE_ROOT="${root}'" SSH_CMD="$TMP/bin/ssh_fail" KEEP_CMD='' bash "$SUT" >"$TMP/out" 2>&1 || rc=$?
+if [ "$rc" -eq 2 ] && grep -qx 'FATAL: invalid REMOTE_ROOT' "$TMP/out"; then
+	ok "a quote cannot break the remote root assignment"
+else
+	bad "invalid root was not rejected locally (rc=$rc)"
+fi
+
+for opt in --mode --remote; do
+	rc=0
+	SSH_CMD="$TMP/bin/ssh_fail" bash "$SUT" "$opt" >"$TMP/out" 2>&1 || rc=$?
+	if [ "$rc" -eq 2 ] && grep -q 'requires an argument' "$TMP/out"; then
+		ok "$opt needs a value, not a missing-file verdict"
+	else
+		bad "$opt without a value: rc=$rc"
+	fi
+done
+
+# Support the same single executable path as the deploy caller.
+cp "$TMP/bin/ssh" "$TMP/bin/with space"
+rc=$(drive "$TMP/keep-all" "$TMP/bin/with space")
+if [ "$rc" -eq 0 ] && grep -q 'would keep all' "$TMP/out"; then
+	ok "SSH wrapper path containing whitespace"
+else
+	bad "SSH wrapper path was split (rc=$rc)"
 fi
 
 echo "RESULT: $pass passed, $fail failed"
