@@ -103,6 +103,38 @@ else
 	bad "the runner would not notice a test writing into the repository"
 fi
 
+# Pin the event block: branch pushes must not duplicate pull-request checks.
+if /usr/bin/python3 -I -B - "$PWD" <<'PY'; then
+from pathlib import Path
+import sys
+
+workflow = (Path(sys.argv[1]) / ".github/workflows/ci.yml").read_text()
+lines = workflow.splitlines()
+start = lines.index("on:")
+end = next(
+    index for index in range(start + 1, len(lines))
+    if lines[index] and not lines[index].startswith((" ", "#"))
+)
+actual = [line for line in lines[start:end] if line.strip()]
+expected = [
+    "on:",
+    "  push:",
+    "    branches:",
+    "      - master",
+    "  pull_request:",
+    "  workflow_dispatch:",
+]
+if actual != expected:
+    raise AssertionError(
+        "CI must check master pushes, pull requests and manual dispatch only; "
+        f"got {actual!r}"
+    )
+PY
+	ok "CI checks master pushes, pull requests and manual runs without overlap"
+else
+	bad "CI triggers duplicate branch checks or omit an enabled event"
+fi
+
 # Exercise the diagnostic step itself: a Bash-only failed test must be rerun
 # with Bash, while POSIX tests and a clean suite retain their own behavior.
 if /usr/bin/python3 -I -B - "$PWD" <<'PY'; then

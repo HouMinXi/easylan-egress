@@ -28,19 +28,15 @@ on:
   push:
     branches:
       - master
-      - 'fix/**'
-      - 'feat/**'
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Grouped by branch, not by ref: a push to a branch and the pull request opened from
-# it are the same work. Keying on `github.ref` gives them different groups
-# (`refs/heads/...` versus `refs/pull/N/merge`), so both ran to completion. A pull
-# request from a fork keeps its own group: a fork's `master` is not this `master`,
-# and matching names used to let one cancel the other.
+# PR updates run once because only master subscribes to push events. Keep newer
+# runs able to cancel stale work on the same branch, including manual runs. A
+# fork's pull request keeps its own group so its master cannot cancel this master.
 concurrency:
   group: ci-${{ github.workflow }}-${{ (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref) || github.ref_name }}
   cancel-in-progress: true
