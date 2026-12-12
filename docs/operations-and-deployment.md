@@ -15,17 +15,30 @@ Atomic bundle deployment, startup adoption, reactive authentication handling, in
 
 ### Deployment Workflow
 
-1. **Preflight Validation**: Resolves the seven-file core bundle, including `/usr/local/lib/surflare/dns_transition.py`, from `scripts/installed-files.list` (or all 34 listed artifacts with `--all`) and exits with an error on bare unbundled file arguments. Validates bash/ash syntax, Python abstract syntax tree (AST) compilation, and local-vs-live-remote `NODE=` / `TRANSIT=` parity against the target router.
-2. **Stage and Snapshot**: Streams a tarball over Secure Copy (SCP) (`SCP_CMD` runs quoted without embedded flags; OpenSSH 9 and later default to Secure File Transfer Protocol (`SFTP`), which requires an SFTP server on the router such as `/usr/lib/sftp-server` or a wrapper script), verifies SHA-256 digests on the router, unpacks files into a temporary staging directory (`/tmp/surflare-stage-*`), and snapshots active prior files under `/etc/surflare/rollback-<release>/prev/` with a standalone `rollback.sh`.
+1. **Preflight validation**: Select the core bundle or, with `--all`, every entry in `scripts/installed-files.list`. Check script syntax and compare `NODE=` and `TRANSIT=` with the running router's settings.
+2. **Stage and snapshot**: The router creates a random directory under `/tmp` with mode `0700` before either upload. Both the archive and `remote-install.sh` go into this directory. The router extracts the archive into `unpacked/`, checks each file's SHA-256 digest, and saves the old files under `/etc/surflare/rollback-<release>/prev/` alongside `rollback.sh`. A per-attempt suffix distinguishes retries of the same bundle within a second. If the backup directory already exists, staging stops rather than overwriting it. OpenSSH 9 and later use the SSH File Transfer Protocol (SFTP) by default for `scp`. If the router lacks an SFTP server, set `SCP_CMD` to a wrapper executable, not a command with flags.
 3. **Atomic Switch and File-Descriptor Pinning**: Transfers the install step as a staged `remote-install.sh` file executed via `sh` (avoiding Dropbear command-line length limits), creates the immutable `/etc/surflare/releases/<release>/` directory marked by `.bundle-release`, points target symlinks through `/etc/surflare/current`, and flips `current` in one `mv -T -f` step on both install and rollback. Active consumers (`surflare_watchdog.sh`, `20-surflare-lan-tproxy`, and `/etc/init.d/surflare-watchdog`) resolve their active release directory from open `/proc/*/fd/*` file descriptors at startup, and `surflare_watchdog.sh` records `/run/surflare_watchdog.bundle_pin` so running daemons stay pinned to their release during `--no-restart` upgrades (rejecting `--no-restart` if an unpinned daemon is live).
 4. **Deadman Timer and Commit**: Before flipping `/etc/surflare/current`, deployment arms `/run/surflare_deploy.pending`. When the Secure Shell (SSH) connection drops or post-flip verification (daemon process identifier (PID), manifest SHA-256 and file modes, `.bundle-release`, and executable or `sh -n` checks on `/usr/bin/zoro-exit`) fails, the deadman triggers `rollback.sh --deadman`. Verification completes by disarming the timer and writing `COMMITTED`. Standalone `rollback.sh` or `scripts/surflare_deploy.sh --rollback` restores the prior bundle even after commit.
 
 ### Deployment Exit Codes
 
-| Invocation | Exit `0` | Exit `1` | Exit `2` | Exit `3` | Exit `4` |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| Normal install / upgrade | Deployed (`COMMITTED`) or operator declined `[y/N]` prompt | Preflight/SCP/staging abort, or `ROLLBACK VERIFIED` after post-flip failure | `ROLLBACK FAILED` | `UNKNOWN OUTCOME` (disconnect / unconfirmed) | `NOTHING RAN` (`APPLY_PUSH_FAILED`: unwritable `apply.out`, local write error, or `remote-install.sh` `SCP` failure during install push; router untouched) |
-| Explicit `--rollback` | `ROLLBACK VERIFIED` | No active rollback snapshot found | `ROLLBACK FAILED` | `UNKNOWN OUTCOME` | Not used |
+| Exit | Install, including `--no-restart` | Explicit `--rollback` |
+| :--- | :--- | :--- |
+| `0` | Committed and retention passed, or the operator declined the prompt | Rollback verified |
+| `1` | Preflight, archive upload or staging failed, or rollback after a failed switch succeeded | No active snapshot found |
+| `2` | Rollback failed | Rollback failed |
+| `3` | Could not confirm the install or rollback outcome | Could not confirm the rollback outcome |
+| `4` | The installer could not be prepared or sent. It did not run. | Not used |
+| `5` | Committed, but the keep rules miss one or more files (`MISSING`) | Not used |
+| `6` | Committed, but retention could not be verified (`UNKNOWN`) | Not used |
+
+Check for `INSTALL_STATUS=COMMITTED` before treating exit `0` as an installation. The script then reports `UPGRADE_RETENTION=PASS`, `MISSING` or `UNKNOWN`. The check uses the full manifest in the selected repository, even for a core install. It checks path coverage, not a simulated firmware upgrade.
+
+For `5`, check the paths marked `WOULD-BE-LOST` against the router's keep rules. For `6`, first check that `surflare_upgrade_audit.sh` is executable next to the deployment script. Then check the connection and read permissions. A failed Secure Shell (SSH) transfer invalidates even a complete-looking list. Either `/etc/sysupgrade.conf` or the files in `/lib/upgrade/keep.d/` can supply the rules. Neither `5` nor `6` rolls back the installation.
+
+To recheck without reinstalling, run `scripts/surflare_upgrade_audit.sh` with the same `--remote` and `--mode`. If you used `--repo`, set `DEPLOY_REPO` to that directory. The audit exits `0` for full coverage, `1` for missing paths and `2` for an incomplete check. The separate file drift check is advisory. It runs after a restart on the router, not with `--no-restart` or a nonempty `REMOTE_ROOT`.
+
+For a test installation under `REMOTE_ROOT`, both install modes check retention. The default reader looks for `etc/sysupgrade.conf` and `lib/upgrade/keep.d/` under that root. Keep rules still refer to paths such as `/usr/bin/zoro-exit`, without the test prefix. Use the same `REMOTE_ROOT` to repeat the audit. An explicit `KEEP_CMD` replaces the reader and must select its own source.
 
 ## Crash Recovery and Proxy Adoption
 

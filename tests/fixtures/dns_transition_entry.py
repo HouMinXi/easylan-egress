@@ -129,6 +129,7 @@ def install_bundle(mode, *, all_files=False):
     result = subprocess.run(
         args, env={**os.environ, 'SSH_CMD': str(tools / 'ssh'),
                    'SCP_CMD': str(tools / 'scp'), 'DEPLOY_WAIT': '1',
+                   'KEEP_CMD': "printf '%s\\n' /usr/ /etc/",
                    'REMOTE_ROOT': str(box), 'DEPLOY_CONFIRM_TIMEOUT': '2'},
         capture_output=True, text=True, timeout=18, check=False,
     )
