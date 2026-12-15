@@ -1737,105 +1737,110 @@ else
 	bad "mode.conf fail-closed check failed (unk=$_unk_on/$_unk_off/$_unk_hp/$_unk_wd dir=$_dir_on/$_dir_off/$_dir_hp/$_dir_wd sym=$_sym_on/$_sym_off/$_sym_hp/$_sym_wd)"
 fi
 
-# --- Case 5: Real surflare-bootlock empty-killswitch + retired retention + hotplug stopped-listener fail-closed ---
+# --- Case 5: boot guard arms only through boot(), outlives its deadline, and blocks WAN ---
 printf 'MODE="rule"\nSESSION_MODE="retired"\n' >/etc/surflare/mode.conf
 nft delete table inet sw_lan_tproxy 2>/dev/null || true
 nft delete table inet surflare 2>/dev/null || true
 nft delete table inet surflare_boot_lock 2>/dev/null || true
 nft delete table inet killswitch 2>/dev/null || true
 nft add table inet killswitch
+rm -rf /run/surflare-bootlock
+mkdir -p /etc/rc.d /etc/init.d /var/lock
+ln -sf /repo/router/services/procd/surflare-bootlock /etc/init.d/surflare-bootlock
+ln -sf ../init.d/surflare-bootlock /etc/rc.d/S18surflare-bootlock
+: >/var/lock/zoro-exit.lock
 
+# The procd entry points no longer arm anything: only boot owns the guard.
 BOOTLOCK_TIMEOUT=1 SURFLARE_MODE_CONF=/etc/surflare/mode.conf /bin/sh -c '
 	logger() { :; }
 	eval "$(tail -n +2 /repo/router/services/procd/surflare-bootlock)"
 	start_service
 '
+_bl_start_armed=0
+nft list table inet surflare_boot_lock >/dev/null 2>&1 && _bl_start_armed=1
+for _entry in start_service stop_service; do
+	_body=$(sed -n "/^${_entry}[[:space:]]*()/,/^}/p" /repo/router/services/procd/surflare-bootlock)
+	[ -n "$_body" ] || _bl_start_armed=1
+	printf '%s\n' "$_body" |
+		grep -v '^[[:space:]]*#' | grep -q '\bboot\b' && _bl_start_armed=1
+done
+
+# A first arm outside early boot is refused before any table is created.
+BOOTLOCK_TIMEOUT=1 SURFLARE_NFT_LOCK=/var/lock/zoro-exit.lock SURFLARE_MODE_CONF=/etc/surflare/mode.conf /bin/sh -c '
+	logger() { :; }
+	eval "$(tail -n +2 /repo/router/services/procd/surflare-bootlock)"
+	boot
+' 2>/dev/null
+_bl_late_rc=$?
+_bl_late_armed=0
+nft list table inet surflare_boot_lock >/dev/null 2>&1 && _bl_late_armed=1
+
+# An invalid alarm interval is rejected instead of arming an unchecked guard.
+rm -rf /run/surflare-bootlock
+BOOTLOCK_TIMEOUT=0 SURFLARE_NFT_LOCK=/var/lock/zoro-exit.lock SURFLARE_MODE_CONF=/etc/surflare/mode.conf /bin/sh -c '
+	logger() { :; }
+	eval "$(tail -n +2 /repo/router/services/procd/surflare-bootlock)"
+	initscript=/etc/rc.d/S18surflare-bootlock
+	boot
+' 2>/dev/null
+_bl_bad_to=$?
+_bl_bad_to_armed=0
+nft list table inet surflare_boot_lock >/dev/null 2>&1 && _bl_bad_to_armed=1
+_bl_bad_to_state=0
+[ -e /run/surflare-bootlock ] && _bl_bad_to_state=1
+
+# The early-boot arm installs the guard and keeps it past the deadline: the
+# alarm only reports, it never releases and never publishes a completion.
+BOOTLOCK_TIMEOUT=1 SURFLARE_NFT_LOCK=/var/lock/zoro-exit.lock SURFLARE_MODE_CONF=/etc/surflare/mode.conf /bin/sh -c '
+	logger() { :; }
+	eval "$(tail -n +2 /repo/router/services/procd/surflare-bootlock)"
+	initscript=/etc/rc.d/S18surflare-bootlock
+	boot
+'
+_bl_arm_rc=$?
 _bl_armed=0
 nft list table inet surflare_boot_lock >/dev/null 2>&1 && _bl_armed=1
 sleep 1.6
 _bl_retained=0
 nft list table inet surflare_boot_lock >/dev/null 2>&1 && _bl_retained=1
+_bl_checked=0
+cmp -s /run/surflare-bootlock/arm /run/surflare-bootlock/checked && _bl_checked=1
+_bl_complete=0
+[ -e /run/surflare-bootlock/complete ] && _bl_complete=1
 : >"$SC/srv_direct.jsonl"
 _bl_ext=$(nsenter -t "$CLIENT_PID" -n -- bash -c "$(declare -f tcp_fetch); tcp_fetch 203.0.113.10 8443" || true)
-if [ "$_bl_armed" -eq 1 ] && [ "$_bl_retained" -eq 1 ] &&
+if [ "$_bl_start_armed" -eq 0 ] && [ "$_bl_late_rc" -ne 0 ] && [ "$_bl_late_armed" -eq 0 ] &&
+	[ "$_bl_bad_to" -ne 0 ] && [ "$_bl_bad_to_armed" -eq 0 ] && [ "$_bl_bad_to_state" -eq 0 ] &&
+	[ "$_bl_arm_rc" -eq 0 ] &&
+	[ "$_bl_armed" -eq 1 ] && [ "$_bl_retained" -eq 1 ] && [ "$_bl_checked" -eq 1 ] && [ "$_bl_complete" -eq 0 ] &&
 	[ "$_bl_ext" != "VIA_7895" ] && [ "$_bl_ext" != "DIRECT_203" ] &&
 	! grep -q '"203.0.113.10"' "$SC/srv_direct.jsonl"; then
-	ok "real surflare-bootlock arms despite empty inet killswitch, retains lock past timeout in retired mode, and blocks WAN traffic"
+	ok "boot guard arms only in early boot, keeps the lock past its deadline without publishing a release, and blocks WAN"
 else
-	bad "surflare-bootlock case 5a failed (armed=$_bl_armed retained=$_bl_retained ext=$_bl_ext)"
+	bad "surflare-bootlock case 5a failed (start=$_bl_start_armed late=$_bl_late_rc/$_bl_late_armed bad_to=$_bl_bad_to/$_bl_bad_to_armed/$_bl_bad_to_state arm=$_bl_arm_rc/$_bl_armed retained=$_bl_retained checked=$_bl_checked complete=$_bl_complete ext=$_bl_ext)"
 fi
 
-# Subcase 5a-extra: partial killswitch (forward-only / output-only), unknown/malformed retention,
-# active-killswitch skip & timer removal, and surflare self-destruct timer.
-_bl_part_ok=1
-for _pchain in forward output; do
-	nft delete table inet surflare_boot_lock 2>/dev/null || true
-	nft delete table inet killswitch 2>/dev/null || true
-	nft add table inet killswitch
-	nft add chain inet killswitch "$_pchain" '{ type filter hook '"$_pchain"' priority filter; policy accept; }'
-	nft add rule inet killswitch "$_pchain" reject
-	BOOTLOCK_TIMEOUT=1 SURFLARE_MODE_CONF=/etc/surflare/mode.conf /bin/sh -c '
-		logger() { :; }
-		eval "$(tail -n +2 /repo/router/services/procd/surflare-bootlock)"
-		start_service
-	'
-	nft list table inet surflare_boot_lock >/dev/null 2>&1 || _bl_part_ok=0
-	sleep 1.4
-	nft list table inet surflare_boot_lock >/dev/null 2>&1 || _bl_part_ok=0
-done
-# Malformed SESSION_MODE = "retired" (spaces around =) must evaluate to unknown and retain bootlock.
-printf 'SESSION_MODE = "retired"\n' >/etc/surflare/mode.conf
-nft delete table inet surflare_boot_lock 2>/dev/null || true
-nft delete table inet killswitch 2>/dev/null || true
-BOOTLOCK_TIMEOUT=1 SURFLARE_MODE_CONF=/etc/surflare/mode.conf /bin/sh -c '
+# Re-arming an already reported boot must keep one guard and one deadline
+# record rather than installing a second timer or dropping the table.
+_bl_timer_ok=1
+_bl_arm_before=$(cat /run/surflare-bootlock/arm)
+BOOTLOCK_TIMEOUT=1 SURFLARE_NFT_LOCK=/var/lock/zoro-exit.lock SURFLARE_MODE_CONF=/etc/surflare/mode.conf /bin/sh -c '
 	logger() { :; }
 	eval "$(tail -n +2 /repo/router/services/procd/surflare-bootlock)"
-	start_service
+	boot
 '
-sleep 1.4
-nft list table inet surflare_boot_lock >/dev/null 2>&1 || _bl_part_ok=0
-# Active forward+output killswitch skips start_service AND causes running bootlock timer to remove table.
-nft delete table inet killswitch 2>/dev/null || true
-nft delete table inet surflare_boot_lock 2>/dev/null || true
-printf 'MODE="rule"\nSESSION_MODE="retired"\n' >/etc/surflare/mode.conf
-BOOTLOCK_TIMEOUT=1 SURFLARE_MODE_CONF=/etc/surflare/mode.conf /bin/sh -c '
-	logger() { :; }
-	eval "$(tail -n +2 /repo/router/services/procd/surflare-bootlock)"
-	start_service
-'
-nft list table inet surflare_boot_lock >/dev/null 2>&1 || _bl_part_ok=0
-nft add table inet killswitch
-nft add chain inet killswitch forward '{ type filter hook forward priority filter; policy accept; }'
-nft add chain inet killswitch output '{ type filter hook output priority filter; policy accept; }'
-nft add rule inet killswitch forward reject
-nft add rule inet killswitch output reject
-sleep 1.5
-! nft list table inet surflare_boot_lock >/dev/null 2>&1 || _bl_part_ok=0
-printf 'MODE="rule"\nSESSION_MODE="surflare"\n' >/etc/surflare/mode.conf
-BOOTLOCK_TIMEOUT=1 SURFLARE_MODE_CONF=/etc/surflare/mode.conf /bin/sh -c '
-	logger() { :; }
-	eval "$(tail -n +2 /repo/router/services/procd/surflare-bootlock)"
-	start_service
-'
-! nft list table inet surflare_boot_lock >/dev/null 2>&1 || _bl_part_ok=0
-# Surflare mode without killswitch self-destructs after BOOTLOCK_TIMEOUT=1.
-nft delete table inet killswitch 2>/dev/null || true
-BOOTLOCK_TIMEOUT=1 SURFLARE_MODE_CONF=/etc/surflare/mode.conf /bin/sh -c '
-	logger() { :; }
-	eval "$(tail -n +2 /repo/router/services/procd/surflare-bootlock)"
-	start_service
-'
-nft list table inet surflare_boot_lock >/dev/null 2>&1 || _bl_part_ok=0
-sleep 1.5
-! nft list table inet surflare_boot_lock >/dev/null 2>&1 || _bl_part_ok=0
-printf 'MODE="global" # inline comment   \r\nSESSION_MODE="retired" # trailing comment\r\n' >/etc/surflare/mode.conf
-_mc_mode=$(bash -c '. /repo/surflare_watchdog.sh --source-only; printf "%s|%s" "$MODE" "$SESSION_MODE"')
-[ "$_mc_mode" = "global|retired" ] || _bl_part_ok=0
-if [ "$_bl_part_ok" -eq 1 ]; then
-	ok "surflare-bootlock enforces partial killswitch, unknown/malformed retention, active skip, and surflare self-destruct"
+_bl_rearm_rc=$?
+[ "$_bl_rearm_rc" -eq 0 ] || _bl_timer_ok=0
+nft list chain inet surflare_boot_lock forward >/dev/null 2>&1 || _bl_timer_ok=0
+[ -f /run/surflare-bootlock/arm ] || _bl_timer_ok=0
+[ "$_bl_arm_before" = "$(cat /run/surflare-bootlock/arm)" ] || _bl_timer_ok=0
+if [ "$_bl_timer_ok" -eq 1 ]; then
+	ok "surflare-bootlock re-arm keeps the guard and the original deadline record"
 else
-	bad "surflare-bootlock branch coverage failed"
+	bad "surflare-bootlock branch coverage failed (rearm=$_bl_rearm_rc)"
 fi
+nft delete table inet surflare_boot_lock 2>/dev/null || true
+rm -rf /run/surflare-bootlock
 
 # Verify MODE= whitespace normalization and matched outer quote pairing across _conf_mode and all 5 SESSION_MODE readers.
 awk '/^_read_session_mode\(\) \{/,/^}$/' /repo/surflare_watchdog.sh >"$SC/wd_rsm_mode.sh"
@@ -1904,11 +1909,16 @@ fi
 printf 'MODE="rule"\nSESSION_MODE="retired"\n' >/etc/surflare/mode.conf
 nft delete table inet killswitch 2>/dev/null || true
 nft delete table inet surflare_boot_lock 2>/dev/null || true
-BOOTLOCK_TIMEOUT=1 SURFLARE_MODE_CONF=/etc/surflare/mode.conf /bin/sh -c '
+rm -rf /run/surflare-bootlock
+BOOTLOCK_TIMEOUT=5 SURFLARE_NFT_LOCK=/var/lock/zoro-exit.lock SURFLARE_MODE_CONF=/etc/surflare/mode.conf /bin/sh -c '
 	logger() { :; }
 	eval "$(tail -n +2 /repo/router/services/procd/surflare-bootlock)"
-	start_service
+	initscript=/etc/rc.d/S18surflare-bootlock
+	boot
 '
+# Arm the guard for real first, otherwise the handoff assertion below is
+# satisfied by an empty table and proves nothing.
+nft list table inet surflare_boot_lock >/dev/null 2>&1 || bad "case 5b could not arm the boot guard"
 
 # Hand off from bootlock to watchdog active killswitch, stop :7895 listener, reload via real hotplug.
 bash -c '. "$1/wd_r3_helpers.sh"; . /repo/surflare_watchdog.sh --source-only; log() { :; }; nft_apply_locked() { shift; "$@"; }; _install_killswitch' _ "$SC"
@@ -1924,6 +1934,7 @@ ACTION=load /bin/sh /repo/router/rule/hotplug-nftables-20-surflare-lan-tproxy ||
 _hp_c5_ext=$(nsenter -t "$CLIENT_PID" -n -- bash -c "$(declare -f tcp_fetch); tcp_fetch 203.0.113.10 8443" || true)
 if [ "$_hp_c5_rc" -eq 0 ] &&
 	! nft list table inet surflare_boot_lock >/dev/null 2>&1 &&
+	[ -f /run/surflare-bootlock/complete ] &&
 	! nft list chain inet sw_lan_tproxy prerouting 2>/dev/null | grep -q 'tproxy.*10800' &&
 	nft list chain inet sw_lan_tproxy prerouting 2>/dev/null | grep -q 'comment "surflare-retired"' &&
 	[ "$_hp_c5_ext" != "VIA_7895" ] && [ "$_hp_c5_ext" != "DIRECT_203" ] &&
@@ -1932,8 +1943,89 @@ if [ "$_hp_c5_rc" -eq 0 ] &&
 else
 	bad "case 5b hotplug fail-closed check failed (rc=$_hp_c5_rc ext=$_hp_c5_ext)"
 fi
+# Case 5c: the reconciler must finish an interrupted handoff, must never
+# resurrect the guard behind an armed killswitch, and must not move the first
+# release timestamp.
+_rc_ok=1
+_rc_mark() {
+	[ "$_rc_ok" -eq 1 ] && _rc_stage="$1"
+	return 0
+}
+_rc_mark direct-restore
+: >"$SC/reconcile.log"
+rm -f /run/surflare-bootlock/complete
+# A direct restore with the killswitch already armed must neither reinstall the
+# guard nor log a restoration: the final state alone would hide that mistake,
+# because the watchdog's own release would clean it up again.
+bash -c 'logf=$1; . /etc/init.d/surflare-bootlock; logger() { printf "%s\n" "$*" >>"$logf"; }; _boot_restore_missing_guard /run/surflare-bootlock "$(cat /proc/sys/kernel/random/boot_id)"' _ "$SC/reconcile.log" || _rc_ok=0
+! grep -q 'Missing boot guard restored' "$SC/reconcile.log" || _rc_ok=0
+nft list table inet surflare_boot_lock >/dev/null 2>&1 && _rc_ok=0
+bash -c '. "$1/wd_r3_helpers.sh"; . /repo/surflare_watchdog.sh --source-only; log() { :; }; PLATFORM=router; _reconcile_cold_guard' _ "$SC" || _rc_ok=0
+nft list table inet surflare_boot_lock >/dev/null 2>&1 && _rc_ok=0
+[ -f /run/surflare-bootlock/complete ] || _rc_ok=0
+_rc_mark first-timestamp
+_rc_before=$(cat /run/surflare-bootlock/complete)
+bash -c '. "$1/wd_r3_helpers.sh"; . /repo/surflare_watchdog.sh --source-only; log() { :; }; PLATFORM=router; _release_boot_guard' _ "$SC" || _rc_ok=0
+_rc_after=$(cat /run/surflare-bootlock/complete)
+[ "$_rc_before" = "$_rc_after" ] || _rc_ok=0
+_rc_mark restore-without-killswitch
+# With no killswitch armed, a guard lost inside the boot window is restored.
+nft delete table inet killswitch 2>/dev/null || true
+rm -f /run/surflare-bootlock/complete
+bash -c '. "$1/wd_r3_helpers.sh"; . /repo/surflare_watchdog.sh --source-only; log() { :; }; PLATFORM=router; _reconcile_cold_guard' _ "$SC" || _rc_ok=0
+nft list table inet surflare_boot_lock >/dev/null 2>&1 || _rc_ok=0
+_rc_mark chain-only-killswitch
+# Chains without a single reject rule are not an armed killswitch: the guard
+# has to come back, otherwise the LAN would be left with no protection at all.
+rm -f /run/surflare-bootlock/complete
+nft delete table inet surflare_boot_lock 2>/dev/null || true
+nft delete table inet killswitch 2>/dev/null || true
+nft add table inet killswitch
+nft add chain inet killswitch forward
+nft add chain inet killswitch output
+: >"$SC/reconcile.log"
+bash -c 'logf=$1; . /etc/init.d/surflare-bootlock; logger() { printf "%s\n" "$*" >>"$logf"; }; _boot_restore_missing_guard /run/surflare-bootlock "$(cat /proc/sys/kernel/random/boot_id)"' _ "$SC/reconcile.log" || _rc_ok=0
+nft list table inet surflare_boot_lock >/dev/null 2>&1 || _rc_ok=0
+grep -q 'Missing boot guard restored' "$SC/reconcile.log" || _rc_ok=0
+_rc_mark forward-only-reject
+# A reject in forward only is just as unprotected: output has none.
+nft delete table inet surflare_boot_lock 2>/dev/null || true
+rm -f /run/surflare-bootlock/complete
+nft add rule inet killswitch forward reject
+: >"$SC/reconcile.log"
+bash -c 'logf=$1; . /etc/init.d/surflare-bootlock; logger() { printf "%s\n" "$*" >>"$logf"; }; _boot_restore_missing_guard /run/surflare-bootlock "$(cat /proc/sys/kernel/random/boot_id)"' _ "$SC/reconcile.log" || _rc_ok=0
+nft list table inet surflare_boot_lock >/dev/null 2>&1 || _rc_ok=0
+grep -q 'Missing boot guard restored' "$SC/reconcile.log" || _rc_ok=0
+_rc_mark output-only-reject
+# The mirror half is just as unprotected: reject in output only, none in
+# forward. One chain's verdict must never stand in for the other's.
+nft delete table inet surflare_boot_lock 2>/dev/null || true
+rm -f /run/surflare-bootlock/complete
+nft flush chain inet killswitch forward
+nft add rule inet killswitch output reject
+: >"$SC/reconcile.log"
+bash -c 'logf=$1; . /etc/init.d/surflare-bootlock; logger() { printf "%s\n" "$*" >>"$logf"; }; _boot_restore_missing_guard /run/surflare-bootlock "$(cat /proc/sys/kernel/random/boot_id)"' _ "$SC/reconcile.log" || _rc_ok=0
+nft list table inet surflare_boot_lock >/dev/null 2>&1 || _rc_ok=0
+grep -q 'Missing boot guard restored' "$SC/reconcile.log" || _rc_ok=0
+nft delete table inet killswitch 2>/dev/null || true
+_rc_mark unlock-spelling
+# The publish must stay inside the same locked batch as the destroy, and no
+# spelling of an early unlock may appear in that function.
+_release_src=$(sed -n '/^_boot_release_locked()/,/^}/p' /repo/surflare_watchdog.sh)
+[ -n "$_release_src" ] || _rc_ok=0
+if printf '%s\n' "$_release_src" | grep -qE 'exec 8>&-|flock[[:space:]][^;]*-u'; then
+	_rc_ok=0
+fi
+if [ "$_rc_ok" -eq 1 ]; then
+	ok "reconciler finishes an interrupted handoff, never re-arms behind an armed killswitch, and keeps the first release time"
+else
+	bad "case 5c reconcile failed at $_rc_stage"
+fi
+nft delete table inet surflare_boot_lock 2>/dev/null || true
+rm -rf /run/surflare-bootlock
+
 /bin/bash "$SC/wd_test.sh" --teardown-all
 rm -f /etc/surflare/mode.conf
 
 printf 'RESULT: %d passed, %d failed\n' "$PASS" "$FAIL"
-[ "$FAIL" -eq 0 ] && [ "$PASS" -eq 58 ]
+[ "$FAIL" -eq 0 ] && [ "$PASS" -eq 59 ]

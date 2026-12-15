@@ -108,7 +108,7 @@
   <line x1="412" y1="167" x2="710" y2="167" stroke="#F1F5F9" stroke-width="1"/>
   <text x="412" y="183" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Early boot forward lockdown before firewall</text>
   <text x="412" y="199" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Removed once active killswitch is verified</text>
-  <text x="412" y="215" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Retained past 120s in retired/unknown mode</text>
+  <text x="412" y="215" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Deadline alarm reports only; no auto-release</text>
   <rect x="398" y="244" width="324" height="114" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
   <rect x="398" y="250" width="4" height="102" rx="2" fill="#059669"/>
   <rect x="636" y="254" width="76" height="18" rx="4" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="0.8"/>
