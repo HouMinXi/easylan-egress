@@ -57,3 +57,9 @@ run whatever the exit, and the whole test process group killed on a signal.
 
 - N100 `/usr/local/sbin/surflare_watchdog.sh` and `/usr/bin/zoro-exit` md5 match
   the repository copies exactly; no drift on those two.
+
+## Status 2026-12-15
+
+- P0-1 done: `d68b84f` on `feat/exit-assets` (`deploy/dmit`, `deploy/zoro`), independent review CLEAN.
+- P0-3 done: `c999120` on `fix/test-suite-incremental-evidence`, independent review CLEAN.
+- P0-2 partial: four clean merged worktrees removed. Seven merged worktrees still hold uncommitted files and need an owner decision before removal: `feat/boot-handoff-tests`, `fix/deploy-private-stage-audit`, `fix/zoro-443-hardening`, `fix/zoro-no-fallback`, `feat/zoro-only-design`, `fix/zoro-probe-closeout-20261207`, `fix/zoro-probe-evidence`.
