@@ -62,15 +62,22 @@ fi
 
 read -r month bytes <<EOF
 $(vnstat -i "$iface" --json m 2>/dev/null | python3 -c '
-import json, sys
+import json, sys, time
 raw = sys.stdin.read()
 try:
     d = json.loads(raw)
-    m = d["interfaces"][0]["traffic"].get("month") or []
-    if not m:
+    records = d["interfaces"][0]["traffic"].get("month") or []
+    now = time.localtime()
+    current = None
+    for record in records:
+        date = record.get("date") or {}
+        if date.get("year") == now.tm_year and date.get("month") == now.tm_mon:
+            current = record
+            break
+    if current is None:
         print("- 0")
     else:
-        print("%04d-%02d %d" % (m[0]["date"]["year"], m[0]["date"]["month"], m[0]["rx"] + m[0]["tx"]))
+        print("%04d-%02d %d" % (current["date"]["year"], current["date"]["month"], current["rx"] + current["tx"]))
 except Exception:
     print("! 0")
 ')

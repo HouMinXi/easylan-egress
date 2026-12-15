@@ -113,4 +113,3 @@
 30	tests/test_wake_hook_delegation.sh
 142	tests/test_watchdog_stamp.sh
 211	tests/test_zoro_mode_loss.sh
-210	tests/test_zoro_quota_alert.sh
