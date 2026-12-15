@@ -1,0 +1,44 @@
+# DMIT exit (LAX.AS3.Pro.Pocket)
+
+Files kept here so a reinstall cannot erase the only copy. This repository is
+public: every credential and the node address are placeholders. Real values live
+in `pass` and in the surflare-watchdog project memory, entry 115.
+
+| File | Purpose |
+|---|---|
+| `stage_dmit.py` | Stages xray VLESS+Reality with a TLS decoy fallback and a loopback-only stats API, then writes `/root/.dmit-client-params.json`. It generates `/root/.dmit-x25519.txt` itself on the first run. It does **not** install MariaDB, vnstat or sshd hardening; those were part of the first delivery and are not covered by these assets. |
+| `acceptance.sh` | Read-only acceptance with a real verdict (exit 1 on any failed check): TCP 443, region gate, IP ownership, decoy certificate. |
+| `client-params.json.template` | Shape of the client parameters. The live file is written by the staging script. |
+
+## State on 2026-12-15
+
+Measured after the reinstall: **xray is active**, the decoy answers for
+`www.samsung.com`, the stats API responds on `127.0.0.1:10085`, and
+`acceptance.sh` returned `pass=4 fail=0`. MariaDB and vnstat are inactive, so
+the traffic-accounting part of the first delivery is still missing.
+N100 currently points at Zoro; DMIT is a working standby, not the active path.
+
+(An earlier note in this file claimed the host was empty. That came from a
+service list truncated with `head -12`, which cut off `xray.service`.)
+
+## Order of operations
+
+1. Copy `stage_dmit.py` to the host and run `python3 stage_dmit.py`. The root
+   password is only needed for sshpass-based ssh access; the script never reads
+   `DMIT_ROOT_PASSWORD`.
+2. Fill `__SERVER_IPV4__` in `/root/.dmit-client-params.json` with the address
+   from the activation mail.
+3. Run `DMIT_IP=<ip> bash acceptance.sh` and read the `RESULT:` line.
+
+Re-running the staging script keeps the existing uuid and shortId, so issued
+clients are not invalidated. The Reality keypair changes only when you replace
+`/root/.dmit-x25519.txt` yourself. Backups of the live config are timestamped
+and are never overwritten by a later run.
+
+## Things the config test cannot catch
+
+`xray run -test` accepts a config with no `routing` section, so the api routing
+rule (`inboundTag:["api"] -> outboundTag:"api"`) is written explicitly. Without
+it the api inbound dials itself and floods to `accept4: too many open files`.
+The decoy is `www.samsung.com` on both the server and the client template; the
+SNI has to match `serverNames` or the Reality handshake cannot complete.

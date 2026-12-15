@@ -1,0 +1,80 @@
+# Disable IPv6 (N100 VPN is IPv4 only)
+force-AAAA-SOA yes
+speed-check-mode ping,tcp:80,tcp:443
+
+# SmartDNS - Trusted CN/Foreign DNS Split
+# Design:
+#   domestic group: CN DoT + plain UDP fallback, -exclude-default-group
+#   default group:  foreign DNS via VPN (1.1.1.1/8.8.8.8)
+#   Cross-validation: SmartDNS queries ALL servers in a group concurrently
+#   Hot backup: multiple servers per group, fastest valid result wins
+
+# Listen port (used by dnsmasq as upstream)
+
+# Cache: serve stale during refresh, 4K entries
+cache-size 4096
+serve-expired yes
+serve-expired-ttl 3600
+
+# ── Bootstrap DNS ────────────────────────────────────────────────────────
+# Used ONLY to resolve DoT/DoH server hostnames (e.g., dns.alidns.com)
+# Must be plain UDP, no group assignment
+server 223.5.5.5 -bootstrap-dns -exclude-default-group
+server 114.114.114.114 -bootstrap-dns -exclude-default-group
+
+# ── Domestic DNS (CN, encrypted, hot-backup 3-way) ──────────────────────
+# DoT (TLS encrypted) - primary, prevents ISP injection
+server-tls 223.5.5.5 -group domestic -exclude-default-group
+server-tls 223.6.6.6 -group domestic -exclude-default-group
+server-tls 120.53.53.53 -group domestic -exclude-default-group
+
+# DoH (HTTPS encrypted) - secondary cross-validation source
+server-https https://doh.pub/dns-query -group domestic -exclude-default-group
+server-https https://dns.alidns.com/dns-query -group domestic -exclude-default-group
+
+# Plain UDP - fallback (fastest response when TLS handshake is slow)
+
+# ── Foreign DNS (default group, via VPN) ────────────────────────────────
+# These packets are marked 0x1 by surflare OUTPUT chain -> go through VPN
+# When VPN is down: timeout -> foreign domains fail gracefully (CN still works)
+# stop-loss 20261130: 1.1.1.1 direct path CN-blocked, router DoH unproxied server-https https://1.1.1.1/dns-query -group foreign
+server-https https://dns.cloudflare.com/dns-query -group foreign
+# stop-loss 20261130: 1.0.0.1 direct path CN-blocked, router DoH unproxied server-https https://1.0.0.1/dns-query -group foreign
+
+# ── CN domain list -> domestic group ────────────────────────────────────
+conf-file /etc/smartdns/domain-set/cn_domains.conf
+
+
+
+# ── Force-foreign overrides (domains with CN-IP duality, must use VPN DNS) ─
+conf-file /etc/smartdns/force-foreign.conf
+
+
+# ── Bing: force CN IP DIRECT path (VPN exit IPs trigger redirect loop) ──
+domain-rules /bing.com/ -address 202.89.233.101 -speed-check-mode none
+domain-rules /cn.bing.com/ -address 202.89.233.101 -speed-check-mode none
+
+# -- Akamai CDN: force CN DNS so GeoDNS returns APAC nodes not US nodes --------
+# Bilibili falls back to upos-hz-mirrorakam.akamaized.net (Akamai CDN).
+# Forces CN DNS so Akamai GeoDNS returns APAC nodes (23.46.216.0/24).
+nameserver /akamaized.net/domestic
+nameserver /akamai.net/domestic
+
+# -- CN domain nftset bypass (domain-resolved IPs bypass tproxy) --
+# When a CN domain resolves to a non-CN CDN IP (Cloudflare/Akamai/etc),
+# the resolved IP is added to nftables set -> bypasses tproxy -> direct path.
+# Entries expire after 1h (set timeout). SmartDNS re-adds on next query.
+domain-set -name cn-nftset -file /etc/smartdns/domain-set/cn_domain_flat.txt
+domain-rules /domain-set:cn-nftset/ -nftset #4:inet#sw_lan_tproxy#cn_domain_ips,#6:inet#sw_lan_tproxy#cn6_domain_ips,#4:inet#killswitch#cn_domain_ips,#6:inet#killswitch#cn6_domain_ips
+
+# CN domain learning: audit log for local learning script
+audit-enable yes
+audit-file /var/log/smartdns-audit.csv
+audit-size 512K
+audit-num 2
+
+# Connectivity check domain bypass (tombstone-safe)
+conf-file /etc/smartdns/connectivity-check.conf
+
+# Gmail SMTP 465/587 ISP-direct nftset
+conf-file /etc/smartdns/gmail-smtp.conf
