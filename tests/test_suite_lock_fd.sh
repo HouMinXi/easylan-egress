@@ -51,6 +51,16 @@ else
 	bad "the runner leaks its lock descriptor to every test"
 fi
 
+# Evidence has to survive the run, including a timeout. A runner that goes back
+# to temporary results deleted by cleanup() fails this.
+# shellcheck disable=SC2016  # the pattern must stay a literal $EVIDENCE
+if grep -q 'RUN_TESTS_EVIDENCE' scripts/run-tests.sh &&
+	! grep -qE 'rm -rf[[:space:]]+"?\$EVIDENCE"?' scripts/run-tests.sh; then
+	ok "the runner keeps its results and logs in a persistent evidence directory"
+else
+	bad "the runner no longer preserves evidence"
+fi
+
 # After a run the lock has to be free again.
 LOCK="$TMP/reuse.lock"
 ( exec 9>"$LOCK"; flock -n 9 ) || true
