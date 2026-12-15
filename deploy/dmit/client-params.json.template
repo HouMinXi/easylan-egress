@@ -1,0 +1,11 @@
+{
+  "address": "__SERVER_IPV4__",
+  "port": 443,
+  "id": "__ID__",
+  "publicKey": "__PUBLICKEY__",
+  "shortId": "__SHORTID__",
+  "serverName": "www.samsung.com",
+  "fingerprint": "firefox",
+  "flow": "xtls-rprx-vision",
+  "email": "dmit-tunnel"
+}
