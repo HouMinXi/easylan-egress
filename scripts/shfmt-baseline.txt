@@ -30,7 +30,6 @@
 322	scripts/i226-verify
 13	scripts/learn-cn-domains.sh
 121	scripts/measure_transit_stability.sh
-14	scripts/run-tests.sh
 10	scripts/shellcheck-gate.sh
 26	scripts/surflare-hk-24h-observer.sh
 20	scripts/surflare_drift_check.sh
