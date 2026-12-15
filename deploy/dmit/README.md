@@ -12,10 +12,12 @@ in `pass` and in the surflare-watchdog project memory, entry 115.
 
 ## State on 2026-12-15
 
-Measured after the reinstall: **xray is active**, the decoy answers for
-`www.samsung.com`, the stats API responds on `127.0.0.1:10085`, and
-`acceptance.sh` returned `pass=4 fail=0`. MariaDB and vnstat are inactive, so
-the traffic-accounting part of the first delivery is still missing.
+xray is active, the decoy answers for `www.samsung.com`, the stats API responds
+on `127.0.0.1:10085`, and `acceptance.sh` returned `pass=4 fail=0`.
+Traffic accounting is back: vnstat watches eth0 and `zoro-quota-alert.sh` runs
+daily from `/etc/cron.d/dmit-quota-alert` with `QUOTA_GB=1500`, verified against
+the current-month record. MariaDB was dropped as unnecessary: no consumer was
+ever identified, and the stats API already reports per-user traffic.
 N100 currently points at Zoro; DMIT is a working standby, not the active path.
 
 (An earlier note in this file claimed the host was empty. That came from a
