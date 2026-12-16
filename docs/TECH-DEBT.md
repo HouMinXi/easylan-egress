@@ -42,9 +42,6 @@ run whatever the exit, and the whole test process group killed on a signal.
    amendment sections. The body said DMIT was not yet bought after it was
    delivered. Rewrite the body as current architecture plus change history
    instead of appending more amendments.
-6. `router/services/procd/smartdns` is a stale third-party copy. It must never
-   overwrite the live `/etc/init.d/smartdns`; mark it or remove it from the
-   deploy surface.
 
 ## P2 -- background
 
@@ -58,8 +55,12 @@ run whatever the exit, and the whole test process group killed on a signal.
 - N100 `/usr/local/sbin/surflare_watchdog.sh` and `/usr/bin/zoro-exit` md5 match
   the repository copies exactly; no drift on those two.
 
-## Status 2026-12-15
+## Status 2026-12-16
 
 - P0-1 done: `d68b84f` on `feat/exit-assets` (`deploy/dmit`, `deploy/zoro`), independent review CLEAN.
 - P0-3 done: `c999120` on `fix/test-suite-incremental-evidence`, independent review CLEAN.
+- P1-6 done on `fix/smartdns-vendored-copy`: the stale vendored script and its
+  install-time copy block are removed. The recovery lab reads the frozen fixture
+  at `tests/fixtures/smartdns-init`, and the health check accepts both the 2023
+  in-function guard and the 2025 call-site guard.
 - P0-2 partial: four clean merged worktrees removed. Seven merged worktrees still hold uncommitted files and need an owner decision before removal: `feat/boot-handoff-tests`, `fix/deploy-private-stage-audit`, `fix/zoro-443-hardening`, `fix/zoro-no-fallback`, `feat/zoro-only-design`, `fix/zoro-probe-closeout-20261207`, `fix/zoro-probe-evidence`.

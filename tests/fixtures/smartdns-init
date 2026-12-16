@@ -1,4 +1,7 @@
 #!/bin/sh /etc/rc.common
+# Frozen test fixture: the 2023 smartdns init script this lab was
+# written against. Not deployed anywhere; production uses the
+# newer package script, whose guard sits at the call site.
 #
 # Copyright (C) 2018-2023 Ruilin Peng (Nick) <pymumu@gmail.com>.
 #

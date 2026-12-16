@@ -4,7 +4,7 @@
 # Every number below depends on the shfmt version the gate runs, so that version is
 # pinned in .github/workflows/ci.yml (SHFMT_VERSION) and the CI job asserts it.
 62	diag-proxy-broken.sh
-446	install.sh
+432	install.sh
 2	laptop/services/openrc/surflare-early-detector
 6	laptop/services/openrc/surflare-watchdog
 295	laptop/surflare_early_detector.sh
@@ -12,7 +12,7 @@
 18	n100/build-singbox.sh
 2	router/hotplug/30-rps-wan-eth0
 5	router/sbin/set-nic-rings.sh
-122	router/services/procd/smartdns
+122	tests/fixtures/smartdns-init
 52	router/services/procd/surflare-bpf-keepalive
 12	router/services/procd/surflare-early-detector
 126	router/services/procd/surflare-watchdog
