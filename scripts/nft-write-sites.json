@@ -399,6 +399,13 @@
     "reason": "Creates the selected DNS table, sets and rules in one batch. Its caller holds the shared lock through ownership checks and readback."
   },
   {
+    "id": "1bbf20feeaac32fd4fb5530d375583066423bdc9f96c5789dcab527809896095:1",
+    "owner": "_dns_transition_batch",
+    "command": "timeout -k 1 5 nft -j -f -",
+    "wrapped": false,
+    "reason": "One DNS-only JSON batch from the transition coordinator; the watchdog acquires the existing policy lock on fd 8 and the coordinator verifies that inherited lock before submission."
+  },
+  {
     "id": "8286542033e5dc654ecb112961a7eb3e202c2b8824532df3950a50f72384f135:1",
     "owner": "_unarm_killswitch_output",
     "command": "nft_apply_locked unarm killswitch output nft -f -",
@@ -413,11 +420,25 @@
     "reason": "Shared-lock replacement of killswitch output; boot-lock deletion concerns a separate table."
   },
   {
-    "id": "1c2c6fd9ff57f972d8d40627026d102901542771266188ba5be54acd4d189a34:1",
-    "owner": "_reinstall_killswitch_output",
+    "id": "4ef68721c3f105c786a72b4c01f1574305337b2c05bb5691f2e005dc408e32c8:1",
+    "owner": "_boot_release_locked",
     "command": "nft destroy table inet surflare_boot_lock",
     "wrapped": false,
-    "reason": "Shared-lock replacement of killswitch output; boot-lock deletion concerns a separate table."
+    "reason": "The boot guard is released while this shell holds the policy lock: _release_boot_guard takes fd 8 before calling this function, and the completion record is published in the same locked batch."
+  },
+  {
+    "id": "844f2750f3a06a6b136b5a7dc062899ea0309ae433fb7ca895623aafa77e37e8:1",
+    "owner": "_boot_release_locked",
+    "command": "nft destroy table inet surflare_boot_lock",
+    "wrapped": false,
+    "reason": "The boot guard is released while this shell holds the policy lock: _release_boot_guard takes fd 8 before calling this function, and the completion record is published in the same locked batch."
+  },
+  {
+    "id": "844f2750f3a06a6b136b5a7dc062899ea0309ae433fb7ca895623aafa77e37e8:2",
+    "owner": "_boot_release_locked",
+    "command": "nft destroy table inet surflare_boot_lock",
+    "wrapped": false,
+    "reason": "The boot guard is released while this shell holds the policy lock: _release_boot_guard takes fd 8 before calling this function, and the completion record is published in the same locked batch."
   },
   {
     "id": "7c1568557b9ae3e99e29bc6f7d241b6b83b841fbcd0ec409653b56d96018ac33:1",
@@ -430,13 +451,6 @@
     "id": "d588c552ecc1f47d0b7a72c53ee3d8c4020b852be9e1abb6c80bf861cb2e6250:1",
     "owner": "_install_killswitch",
     "command": "nft add element inet killswitch bypass_src { ${BYPASS_LAN_DEVICES} }",
-    "wrapped": false,
-    "reason": "The table replacement uses the shared wrapper; subsequent set refills do not replace chains. Boot-lock deletion concerns a separate table."
-  },
-  {
-    "id": "a323bcd82a86da6a149b2301eaa314a96c61e2206ade2e8b24d984af7c090070:1",
-    "owner": "_install_killswitch",
-    "command": "nft destroy table inet surflare_boot_lock",
     "wrapped": false,
     "reason": "The table replacement uses the shared wrapper; subsequent set refills do not replace chains. Boot-lock deletion concerns a separate table."
   },
@@ -775,12 +789,5 @@
     "command": "nft delete table inet watchdog_trace",
     "wrapped": false,
     "reason": "Trace cleanup or IPv6 bypass-set refill; no replacement of ensure-owned chains at these exact sites."
-  },
-  {
-    "id": "1bbf20feeaac32fd4fb5530d375583066423bdc9f96c5789dcab527809896095:1",
-    "owner": "_dns_transition_batch",
-    "command": "timeout -k 1 5 nft -j -f -",
-    "wrapped": false,
-    "reason": "One DNS-only JSON batch from the transition coordinator; the watchdog acquires the existing policy lock on fd 8 and the coordinator verifies that inherited lock before submission."
   }
 ]

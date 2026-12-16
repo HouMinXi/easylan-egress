@@ -440,15 +440,27 @@ threading.Event().wait()
             return p.read_text(encoding="utf-8", errors="replace").count(f"accepted udp:{DEST_EXT}:53")
 
         # Phase 1: Installed S18 /etc/init.d/surflare-bootlock boot
+        # A real boot reaches the guard through the rc.d symlink, and rc.common
+        # exports that path as initscript. Only that identity may arm it, so the
+        # driver has to invoke S18 the way the box really does.
+        rc_dir = Path("/etc/rc.d")
+        rc_dir.mkdir(parents=True, exist_ok=True)
+        s18 = rc_dir / "S18surflare-bootlock"
+        if not s18.is_symlink():
+            s18.symlink_to("../init.d/surflare-bootlock")
         b_env = dict(BASE_ENV, BOOTLOCK_TIMEOUT="2")
-        cmd("/etc/init.d/surflare-bootlock", "boot", env=b_env)
+        cmd("/etc/rc.d/S18surflare-bootlock", "boot", env=b_env)
         tbl_now = cmd(NFT, "list", "table", "inet", "surflare_boot_lock", must=False).returncode == 0
         blocked_initial = client_http(DEST_EXT) is None
         time.sleep(2.6)
         tbl_retained = cmd(NFT, "list", "table", "inet", "surflare_boot_lock", must=False).returncode == 0
         blocked_after_timer = client_http(DEST_EXT) is None
         syslog_txt = Path("/out/syslog.log").read_text(encoding="utf-8") if Path("/out/syslog.log").exists() else ""
-        s18_bootlock_ok = tbl_now and blocked_initial and tbl_retained and blocked_after_timer and ("Boot lock retained" in syslog_txt)
+        # The deadline alarm must report the unverified handoff without either
+        # releasing the table or publishing a completion record.
+        s18_bootlock_ok = (tbl_now and blocked_initial and tbl_retained and blocked_after_timer
+                           and ("Boot handoff unverified" in syslog_txt)
+                           and not Path("/run/surflare-bootlock/complete").exists())
 
         # Phase 2: Installed S95 /etc/init.d/surflare-watchdog start (no ZORO_EXIT_BIN / SURFLARE_LAN_TPROXY_NFT env)
         rt_env = dict(
@@ -700,17 +712,29 @@ threading.Event().wait()
         cmd("/etc/init.d/surflare-watchdog", "stop", env=rt_bb_env, must=False)
         cmd(NFT, "flush", "ruleset", must=False)
 
-        # Phase 5: Fix-site bug-injection teeth on S18 retired retention
+        # Phase 5: Fix-site bug-injection teeth. The defect this guard exists to
+        # prevent is a timeout releasing the lock, so inject exactly that into
+        # the deadline alarm and require the injected copy to lose the table.
         inj_bl = Path("/run/bootlock_injected")
         bl_src = Path("/etc/init.d/surflare-bootlock").read_text(encoding="utf-8")
-        needle = 'if [ "$_sm" = "retired" ] || [ "$_sm" = "unknown" ]; then'
-        assert needle in bl_src, "bootlock retention guard missing"
-        inj_bl.write_text(bl_src.replace(needle, "if false; then # INJECTED", 1), encoding="utf-8")
+        needle = '_boot_report "$state" "$identity" "$armed" "$deadline" || :'
+        assert needle in bl_src, "bootlock deadline report missing"
+        inj_bl.write_text(bl_src.replace(
+            needle,
+            'nft destroy table inet surflare_boot_lock # INJECTED timeout release\n\t' + needle,
+            1), encoding="utf-8")
         inj_bl.chmod(0o755)
-        cmd(str(inj_bl), "boot", env=dict(BASE_ENV, BOOTLOCK_TIMEOUT="1"))
+        # Install the mutant where S18 really loads it from: only the rc.d path
+        # may create the first arm, so injecting beside the init script would
+        # measure the early-boot refusal instead of the defect.
+        Path("/etc/init.d/surflare-bootlock").write_text(
+            inj_bl.read_text(encoding="utf-8"), encoding="utf-8")
+        cmd("rm", "-rf", "/run/surflare-bootlock", must=False)
+        cmd("/etc/rc.d/S18surflare-bootlock", "boot", env=dict(BASE_ENV, BOOTLOCK_TIMEOUT="1"))
         inj_armed_initially = cmd(NFT, "list", "table", "inet", "surflare_boot_lock", must=False).returncode == 0
         time.sleep(1.6)
         inj_self_destructed = inj_armed_initially and cmd(NFT, "list", "table", "inet", "surflare_boot_lock", must=False).returncode != 0
+        Path("/etc/init.d/surflare-bootlock").write_text(bl_src, encoding="utf-8")
 
         wan_dns_log = (O / "wan-dns.stderr").read_text(encoding="utf-8", errors="replace") if (O / "wan-dns.stderr").is_file() else ""
         dns_saw_proxy_exit = (f"from {EXIT_IP}" in wan_dns_log) and (hits_p4 >= 3)

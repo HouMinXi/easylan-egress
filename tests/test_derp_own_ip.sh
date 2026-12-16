@@ -76,8 +76,10 @@ else
 	bad "the watchdog names the killswitch table in $n places"
 fi
 
-awk "/nft -f - <<'NFTEOF'/,/^NFTEOF\$/" "$BOOTLOCK" |
-	sed "1d;/^NFTEOF\$/d" > "$TMP/bootlock.nft"
+awk "/nft -f - <</,/^NFTEOF\$/" "$BOOTLOCK" |
+	# The guard installs as destroy+create or create only: render one form.
+	sed "1d;/^NFTEOF\$/d" |
+	sed 's/^\$op /destroy /' > "$TMP/bootlock.nft"
 [ -s "$TMP/bootlock.nft" ] && ok "boot lock ruleset extracted" || bad "boot lock ruleset empty"
 
 # --- load, or stop here -----------------------------------------------------

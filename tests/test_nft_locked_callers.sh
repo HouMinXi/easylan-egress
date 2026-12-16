@@ -105,6 +105,7 @@ ast = json.loads(subprocess.check_output(
 names = {
     'nft_apply_locked', '_install_killswitch', '_unarm_killswitch_output',
     '_reinstall_killswitch_output', '_remove_surflare_table', '_restore_tproxy',
+    '_release_boot_guard', '_boot_release_locked',
     '_cleanup_dns_fallback_rules', '_remove_dns_fallback',
     '_insert_dns_fallback', '_exemption_present', '_dns_gw_port_lines',
     '_dns_fallback_body',

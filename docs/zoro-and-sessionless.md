@@ -98,7 +98,18 @@ Under `SESSION_MODE=retired`, startup and the main loop skip `surflare` binary v
 
 `_ensure_retired_substrate` maintains `inet surflare` (`output` `type route` and `prerouting` `type filter priority mangle`) with `lo`, `0xff`, `fib daddr type local`, `@lan_ranges`, and `@cn_output` exemptions plus a router TCP `0x2` mark rule so Zoro DNS and probe egress work without an active Surflare session.
 
-`surflare-bootlock` (`START=18`) skips arming only when `inet killswitch` holds active `reject` rules in both `forward` and `output` chains, and keeps `surflare_boot_lock` past `BOOTLOCK_TIMEOUT` when `SESSION_MODE` is `retired` or `unknown` until an active killswitch replaces it. In `SESSION_MODE=retired`, `stop_service()`, `cleanup()`, `deadman()`, and `--teardown` keep household firewall tables active.
+`surflare-bootlock` (`START=18`) arms `surflare_boot_lock` only when invoked through the early-boot rc.d entry point, records the boot identity and the original deadline, and never releases the guard on a timer: the deadline alarm only reports an unverified handoff. The watchdog releases the guard under the policy lock once its killswitch is armed and publishes a completion record in the same batch. In `SESSION_MODE=retired`, `stop_service()`, `cleanup()`, `deadman()`, and `--teardown` keep household firewall tables active.
+
+Accepted failure mode: the guard has **no timeout release**. If the watchdog never reaches a
+successful killswitch install, `surflare_boot_lock` stays armed for the rest of that boot and LAN
+clients lose non-private forwarding. Router management (SSH/web UI, DHCP, DNS to the router) and the
+two tailnet hosts are unaffected because the guard only hooks `forward`, so the box stays repairable
+from inside the LAN. Recovery is `nft destroy table inet surflare_boot_lock` followed by fixing
+whatever kept the watchdog from arming the killswitch. The deadline alarm's
+`Boot handoff unverified; deadline missed` log line is the signal that this has happened; it reports
+and never removes anything. A guard that is still present while the killswitch is already armed is
+re-released by the watchdog's reconcile loop, which also republishes a lost completion record instead
+of re-arming the guard.
 
 If `/etc/surflare/mode.conf` has unrecognized syntax, cannot be read, is non-regular, or is a broken symlink, `_read_session_mode()` resolves `unknown`. Startup fails closed, while `--teardown`, `cleanup()`, `stop_service()`, `deadman()`, and hotplug scripts block destructive table removal and `:10800` loading (`--teardown-all` serves as explicit override). One-shot `--retire-session` requires an already installed `retired` selection and a verified DNS table before stopping the vendor processes or rebuilding policy. It acquires the instance lock and refuses while another watchdog instance is active. It neither changes the installed selection nor provides a shortcut around DNS migration.
 

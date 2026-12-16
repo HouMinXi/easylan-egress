@@ -5,16 +5,12 @@
 # Boot-time lockdown: block LAN overseas traffic before surflare-watchdog
 # starts.  Loads a minimal nft table at S18 (before S19firewall/S20network)
 # that REJECTs non-RFC1918 forwarded traffic from br-lan.  The watchdog
-# removes this table once its own killswitch is armed; in surflare mode a
-# 120s self-destruct timer prevents permanent lockout if the watchdog never
-# starts, while in retired/unknown mode the lock is retained until an active
-# killswitch replaces it.
+# owns removal. The deadline alarm reports an unverified handoff without
+# altering the firewall, even when the watchdog has not started.
 
 USE_PROCD=1
 START=18
 STOP=99
-
-TABLE_NAME="surflare_boot_lock"
 
 _session_mode() {
 	local _mc="${SURFLARE_MODE_CONF:-/etc/surflare/mode.conf}"
@@ -65,26 +61,168 @@ _session_mode() {
 	' "$_mc" 2>/dev/null || printf 'unknown'
 }
 
-_killswitch_active() {
-	local _ks
-	_ks=$(nft list table inet killswitch 2>/dev/null) || return 1
-	printf '%s\n' "$_ks" | awk '
-		/^[[:space:]]*chain (forward|output)[[:space:]]*\{/ { c = $2; next }
-		c != "" && /^[[:space:]]*\}[[:space:]]*$/ { c = ""; next }
-		c != "" && /reject/ { seen[c] = 1 }
-		END { exit !(seen["forward"] && seen["output"]) }
-	'
+# Boot-relative hundredths from the kernel; never compare to wall time.
+_boot_ticks() {
+	LC_ALL=C awk 'NR == 1 && $1 ~ /^[0-9]+[.][0-9][0-9]$/ {
+		gsub(/[.]/, "", $1); printf "%.0f\n", $1 + 0; ok = 1
+	} END { exit !ok }' /proc/uptime
 }
 
-start_service() {
-	# Skip only when an active killswitch with forward+output reject rules is
-	# already armed; an empty or chainless inet killswitch table does not skip.
-	if _killswitch_active; then
+_boot_state_dir() {
+	[ -d "$1" ] && [ ! -L "$1" ] &&
+		[ "$(stat -c '%u:%a' "$1" 2>/dev/null)" = '0:700' ]
+}
+
+_boot_record() {
+	[ -f "$1" ] && [ ! -L "$1" ] &&
+		[ "$(stat -c '%u:%a:%h' "$1" 2>/dev/null)" = '0:600:1' ] &&
+		[ "$(stat -c %s "$1" 2>/dev/null)" -le 192 ]
+}
+
+_boot_release_tick() {
+	local state="$1" identity="$2" armed="$3" deadline="$4" released wake
+	_boot_state_dir "$state" && _boot_record "$state/arm" &&
+		LC_ALL=C awk -v arm="$identity $armed $deadline" '
+			NR == 1 && $0 == arm { ok = 1 } END { exit !(NR == 1 && ok) }
+		' "$state/arm" && _boot_record "$state/complete" &&
+		released=$(LC_ALL=C awk -v arm="$identity $armed $deadline" '
+			NF == 4 && $1 " " $2 " " $3 == arm && $4 ~ /^(0|[1-9][0-9]*)$/ &&
+			    length($4) <= 15 { tick = $4; ok = 1 }
+			END { if (NR != 1 || !ok) exit 1; print tick }
+		' "$state/complete") && wake=$(_boot_ticks) &&
+		[ "$released" -ge "$armed" ] && [ "$released" -le "$wake" ] || return 1
+	printf '%s\n' "$released"
+}
+
+# Compare the release readback with the original deadline, not the wake time.
+_boot_report() {
+	local deadline="$4" released
+	if released=$(_boot_release_tick "$@"); then
+		if [ "$released" -le "$deadline" ]; then
+			logger -t surflare-bootlock "Boot handoff verified on time; release=$released deadline=$deadline"
+		else
+			logger -t surflare-bootlock "Boot handoff verified late; deadline missed; release=$released deadline=$deadline"
+		fi
+	else
+		logger -t surflare-bootlock "Boot handoff unverified; deadline missed"
+	fi
+}
+
+_boot_load_arm() {
+	_boot_state_dir "$1" && _boot_record "$1/arm" || return 1
+	LC_ALL=C awk -v boot="$2" -v now="$3" '
+		function tick(v) { return length(v) <= 15 && v ~ /^(0|[1-9][0-9]*)$/ }
+		NF == 3 && $1 == boot && tick($2) && tick($3) && $2 + 0 <= now + 0 &&
+		    $3 + 0 > $2 + 0 && $3 - $2 <= 99999900 { arm = $0; ok = 1 }
+		END { if (NR != 1 || !ok) exit 1; print arm }
+	' "$1/arm"
+}
+
+# A PID alone can refer to a later process. Read the kernel start tick and
+# reject dead or stopped tasks (the comm field can contain spaces and ')').
+_boot_process() {
+	local row
+	case "$1" in '' | 0* | *[!0-9]*) return 1 ;; esac
+	{ IFS= read -r row <"/proc/$1/stat"; } 2>/dev/null || return 1
+	row=${row##*) }
+	# shellcheck disable=SC2086  # Only the state and numeric fields remain.
+	set -- $row
+	[ "$#" -ge 20 ] || return 1
+	case "$1" in S | R) ;; *) return 1 ;; esac
+	printf '%s %s %s\n' "$1" "$2" "${20}"
+}
+
+_boot_checked() {
+	_boot_record "$1/checked" && cmp -s "$1/arm" "$1/checked"
+}
+
+# A private scheduling receipt names both the waiting shell and its timer.
+_boot_pending() {
+	local state="$1" arm="$2" id armed end worker wstart timer tstart rest p
+	_boot_record "$state/pending" || return 1
+	read -r id armed end worker wstart timer tstart rest <"$state/pending" || return 1
+	[ -z "$rest" ] && [ "$id $armed $end" = "$arm" ] || return 1
+	[ "/proc/$worker/fd/7" -ef "$state/arm" ] || return 1
+	p=$(_boot_process "$worker") || return 1
+	[ "${p##* }" = "$wstart" ] || return 1
+	p=$(_boot_process "$timer") || return 1
+	[ "$p" = "S $worker $tstart" ]
+}
+
+# This one-shot may write audit records, never policy. An interrupted worker
+# drops its arm-file lock in the kernel, so a retry can use the same deadline.
+_boot_alarm() {
+	local state="$1" identity="$2" armed="$3" deadline="$4"
+	local tick left delay worker timer wp tp unused
+	umask 077
+	flock -n 7 || return 1
+	_boot_checked "$state" && return 0
+	tick=$(_boot_ticks) || return 1
+	left=$((deadline - tick))
+	if [ "$left" -gt 0 ]; then
+		delay=$(printf '%d.%02d' "$((left / 100))" "$((left % 100))")
+		IFS=' ' read -r worker unused </proc/self/stat || return 1
+		sleep "${delay%.00}" 7<&- &
+		timer=$!
+		wp=$(_boot_process "$worker") && tp=$(_boot_process "$timer") &&
+			printf '%s %s %s %s %s %s %s\n' "$identity" "$armed" "$deadline" \
+				"$worker" "${wp##* }" "$timer" "${tp##* }" >"$state/pending.new" &&
+			mv "$state/pending.new" "$state/pending" || return 1
+		# BusyBox built without fractional sleep: fall back to whole seconds.
+		if ! wait "$timer"; then
+			sleep "$((left / 100 + 1))" 7<&- || return 1
+		fi
+	fi
+	tick=$(_boot_ticks) && [ "$tick" -ge "$deadline" ] || return 1
+	# A syslog outage must not erase the deadline-check receipt.
+	_boot_report "$state" "$identity" "$armed" "$deadline" || :
+	printf '%s %s %s\n' "$identity" "$armed" "$deadline" >"$state/checked.new" &&
+		mv "$state/checked.new" "$state/checked"
+}
+
+_boot_schedule() {
+	local state="$1" identity="$2" tick arm id armed deadline worker tries=0
+	if ! tick=$(_boot_ticks) || ! arm=$(_boot_load_arm "$state" "$identity" "$tick"); then
+		logger -t surflare-bootlock "ERROR: original boot arm unavailable"
+		return 1
+	fi
+	if _boot_checked "$state" || _boot_pending "$state" "$arm"; then
 		return 0
 	fi
+	read -r id armed deadline <"$state/arm" || return 1
+	(
+		# Function redirections in ash save copies of the old descriptors.
+		# Close them permanently in this child before waiting for the alarm.
+		exec 7<"$state/arm" 8>&- 9>&- </dev/null >/dev/null 2>&1
+		_boot_alarm "$state" "$id" "$armed" "$deadline"
+	) &
+	worker=$!
+	# A fork is not a scheduling acknowledgement. Either the identified
+	# timer is waiting or this arm's deadline check has already reported.
+	while [ "$tries" -lt 50 ]; do
+		if _boot_pending "$state" "$arm" || _boot_checked "$state"; then
+			return 0
+		fi
+		_boot_process "$worker" >/dev/null || break
+		tries=$((tries + 1))
+		command sleep 0.02 2>/dev/null || command sleep 1 || break
+	done
+	_boot_checked "$state" && return 0
+	logger -t surflare-bootlock "ERROR: boot handoff check was not scheduled"
+	return 1
+}
 
-	if nft -f - <<'NFTEOF'; then
-destroy table inet surflare_boot_lock
+# Cold boot replaces its own table. Recovery only creates a missing table:
+# if another writer installed one after the read, the whole batch must fail.
+_boot_install_guard() {
+	local op
+	case "$1" in
+	first) op=destroy ;;
+	missing) op=create ;;
+	*) return 1 ;;
+	esac
+	if ! nft -f - <<NFTEOF; then
+$op table inet surflare_boot_lock
 table inet surflare_boot_lock {
     chain forward {
         type filter hook forward priority -200; policy accept;
@@ -109,37 +247,141 @@ table inet surflare_boot_lock {
     }
 }
 NFTEOF
-		local _timeout="${BOOTLOCK_TIMEOUT:-120}"
-		logger -t surflare-bootlock "Boot lock armed (S18, check ${_timeout}s)"
-		# In surflare mode, self-destruct after timeout to prevent permanent
-		# lockout if the watchdog never starts. In retired/unknown mode, retain
-		# protection unless an active killswitch has replaced it (LAN SSH and
-		# Tailscale remain explicitly accepted above).
-		(
-			sleep "$_timeout"
-			if nft list table inet "$TABLE_NAME" >/dev/null 2>&1; then
-				if _killswitch_active; then
-					nft destroy table inet "$TABLE_NAME" 2>/dev/null || true
-					logger -t surflare-bootlock "Boot lock removed (${_timeout}s timer: active killswitch present)"
-				else
-					_sm=$(_session_mode 2>/dev/null || printf 'surflare')
-					if [ "$_sm" = "retired" ] || [ "$_sm" = "unknown" ]; then
-						logger -t surflare-bootlock "Boot lock retained (SESSION_MODE=${_sm}, active killswitch absent)"
-					else
-						nft destroy table inet "$TABLE_NAME" 2>/dev/null || true
-						logger -t surflare-bootlock "Boot lock self-destructed (${_timeout}s timeout)"
-					fi
-				fi
-			else
-				logger -t surflare-bootlock "Boot lock ${_timeout}s timer: table already removed"
-			fi
-		) 9>&- </dev/null >/dev/null 2>&1 &
-	else
 		logger -t surflare-bootlock "ERROR: failed to arm boot lock"
+		return 1
+	fi
+	if ! nft list chain inet surflare_boot_lock forward >/dev/null; then
+		logger -t surflare-bootlock "ERROR: cannot read back boot guard"
+		return 1
 	fi
 }
 
+# Called by the watchdog with the policy lock. This restores only the
+# original temporary guard; it neither releases it nor publishes completion.
+_boot_killswitch_present() {
+	# Chains alone are not a killswitch: an empty or half-installed table must
+	# never count as protection, so require a reject rule in both chains.
+	nft list chain inet killswitch forward 2>/dev/null | grep -q 'reject' &&
+		nft list chain inet killswitch output 2>/dev/null | grep -q 'reject'
+}
+
+_boot_restore_missing_guard() {
+	local state="$1" identity="$2" tick arm id armed deadline tables present
+	tick=$(_boot_ticks) || return 1
+	arm=$(_boot_load_arm "$state" "$identity" "$tick") || return 1
+	read -r id armed deadline <<EOF
+$arm
+EOF
+	_boot_release_tick "$state" "$id" "$armed" "$deadline" >/dev/null && return 0
+	tables=$(nft -j list tables inet) || return 1
+	present=$(printf '%s\n' "$tables" | jq -er '
+		.nftables | arrays |
+		if all(.[]; has("metainfo") or
+		    (.table.family == "inet" and (.table.name | type) == "string"))
+		then map(select(.table.name == "surflare_boot_lock")) | length
+		else error("invalid table inventory") end') || return 1
+	case "$present" in
+	1) nft list chain inet surflare_boot_lock forward >/dev/null ;;
+	0)
+		# A handoff that already happened must not be undone: with the real
+		# killswitch armed, recreating the guard would silently re-block the LAN.
+		if _boot_killswitch_present; then
+			logger -t surflare-bootlock "Boot guard absent with killswitch armed; not re-arming"
+			return 0
+		fi
+		_boot_install_guard missing || return 1
+		logger -t surflare-bootlock "Missing boot guard restored; handoff unverified"
+		;;
+	*) return 1 ;;
+	esac
+}
+
+boot() {
+	local lock="${SURFLARE_NFT_LOCK:-/var/lock/zoro-exit.lock}"
+	# The redirection below cannot create a missing directory, and a failed
+	# function-call redirection never reaches the function's own logger.
+	# A relative lock path has no directory part; without this, mkdir would
+	# create a directory named after the lock file itself.
+	lockdir=${lock%/*}
+	[ "$lockdir" = "$lock" ] && lockdir=.
+	if ! mkdir -p "$lockdir" 2>/dev/null; then
+		logger -t surflare-bootlock "ERROR: cannot create the boot policy lock directory"
+		return 1
+	fi
+	# Create and tighten the file before it is used: chmod after the redirect
+	# would leave the first copy world-readable.
+	if ! : >>"$lock" 2>/dev/null; then
+		logger -t surflare-bootlock "ERROR: cannot open the boot policy lock file"
+		return 1
+	fi
+	chmod 0600 "$lock" 2>/dev/null || true
+	_boot_arm_locked 8>>"$lock"
+}
+
+_boot_arm_locked() {
+	local state=/run/surflare-bootlock identity arm_tick deadline timeout
+	_tries=0
+	while :; do
+		flock -n 8 && break
+		_tries=$((_tries + 1))
+		if [ "$_tries" -ge 5 ]; then
+			logger -t surflare-bootlock "ERROR: boot policy lock held by another writer"
+			return 1
+		fi
+		sleep 1
+	done
+	IFS= read -r identity </proc/sys/kernel/random/boot_id || return 1
+	[ -n "$identity" ] || return 1
+	if [ ! -e "$state" ] && [ ! -L "$state" ]; then
+		# rc.common passes the invoked script, not the resolved init.d target.
+		if [ "${initscript:-}" != /etc/rc.d/S18surflare-bootlock ] ||
+			[ ! "$initscript" -ef /etc/init.d/surflare-bootlock ]; then
+			logger -t surflare-bootlock "ERROR: first arm requires early boot"
+			return 1
+		fi
+	fi
+	# Validate the interval before any side effect: a rejected arm must leave
+	# neither a guard nor a half-written state directory behind.
+	timeout=${BOOTLOCK_TIMEOUT:-120}
+	case "$timeout" in
+	'' | 0* | *[!0-9]*)
+		logger -t surflare-bootlock "ERROR: invalid boot alarm interval"
+		return 1
+		;;
+	esac
+	[ "${#timeout}" -le 6 ] || return 1
+	arm_tick=$(_boot_ticks) || return 1
+	deadline=$((arm_tick + timeout * 100))
+	if ! (umask 077 && mkdir "$state") 2>/dev/null; then
+		if [ ! -d "$state" ]; then
+			logger -t surflare-bootlock "ERROR: cannot create the boot state directory"
+			return 1
+		fi
+		_boot_schedule "$state" "$identity"
+		return $?
+	fi
+
+	# The durable record comes first: a crash from here on leaves an arm with no
+	# guard, which the reconciler can restore and the watchdog can release.
+	if ! (umask 077 && printf '%s %s %s\n' "$identity" "$arm_tick" "$deadline" >"$state/arm.new" &&
+		mv "$state/arm.new" "$state/arm"); then
+		logger -t surflare-bootlock "ERROR: cannot save original boot deadline"
+		rm -rf "$state"
+		return 1
+	fi
+	if ! _boot_install_guard first; then
+		logger -t surflare-bootlock "ERROR: boot guard install failed; arm record kept for recovery"
+		return 1
+	fi
+	logger -t surflare-bootlock "Boot lock armed (S18, check ${timeout}s)"
+	_boot_schedule "$state" "$identity"
+}
+
+start_service() {
+	# rc.common may call start on restart or reload. Only boot arms the guard.
+	:
+}
+
 stop_service() {
-	nft destroy table inet "$TABLE_NAME" 2>/dev/null || true
-	logger -t surflare-bootlock "Boot lock removed"
+	:
 }

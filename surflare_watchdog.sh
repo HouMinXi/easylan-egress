@@ -5093,12 +5093,14 @@ NFTEOF
 		_clear_zoro_restore_stamp
 	fi
 
-	# Remove boot-time lockdown if still present
-	if nft list table inet surflare_boot_lock >/dev/null 2>&1; then
-		if nft destroy table inet surflare_boot_lock 2>/dev/null; then
-			log "Boot lock removed: killswitch output reinstalled"
-		else
+	# Publish the boot handoff under the policy lock, as in _install_killswitch.
+	if _release_boot_guard; then
+		log "Boot lock removed: killswitch output reinstalled"
+	else
+		if nft list table inet surflare_boot_lock >/dev/null 2>&1; then
 			log "WARN: boot lock still present after destroy attempt"
+		else
+			log "WARN: boot handoff could not be published"
 		fi
 	fi
 }
@@ -5168,6 +5170,101 @@ _killswitch_needs_install() {
 	return 1
 }
 
+# Release the boot guard and publish the handoff in one locked batch. The
+# deadline alarm only reads these records: without a completion record the next
+# reconcile would put the guard back after a successful handoff.
+#
+# This runs in the watchdog's own shell rather than through nft_apply_locked:
+# that helper execs its command, so it cannot run a shell function, and the
+# release has to stay in the shell that owns the killswitch install.
+_release_boot_guard() {
+	[ -e /proc/self/fd/8 ] && return 70
+	exec 8>>"$NFT_LOCK_FILE" || return 70
+	_boot_release_locked
+	_rc=$?
+	exec 8>&-
+	return "$_rc"
+}
+
+_boot_release_locked() {
+	_tries=0
+	while :; do
+		_rc=0
+		flock -n 8 || _rc=$?
+		[ "$_rc" -eq 0 ] && break
+		[ "$_rc" -eq 1 ] || return 70
+		_tries=$((_tries + 1))
+		[ "$_tries" -ge 5 ] && return 75
+		sleep 1
+	done
+	state=/run/surflare-bootlock
+	if [ ! -d "$state" ]; then
+		# No armed boot guard: nothing to publish. Remove a stale table only.
+		nft list table inet surflare_boot_lock >/dev/null 2>&1 || return 0
+		nft destroy table inet surflare_boot_lock 2>/dev/null || return 1
+		return 0
+	fi
+	. /etc/init.d/surflare-bootlock || return 1
+	IFS= read -r identity </proc/sys/kernel/random/boot_id || return 1
+	[ -n "$identity" ] || return 1
+	arm=$(_boot_load_arm "$state" "$identity" "$(_boot_ticks)") || return 1
+	set -- $arm
+	id=$1
+	armed=$2
+	deadline=$3
+	# A completed handoff keeps its first release timestamp: a later killswitch
+	# reinstall must not move it and flip the deadline verdict.
+	if _boot_release_tick "$state" "$id" "$armed" "$deadline" >/dev/null 2>&1; then
+		if nft list table inet surflare_boot_lock >/dev/null 2>&1; then
+			nft destroy table inet surflare_boot_lock || return 1
+		fi
+		return 0
+	fi
+	if nft list table inet surflare_boot_lock >/dev/null 2>&1; then
+		nft destroy table inet surflare_boot_lock || return 1
+	fi
+	released=$(_boot_ticks) || return 1
+	(umask 077 && printf '%s %s %s %s\n' "$id" "$armed" "$deadline" "$released" >"$state/complete.new" &&
+		mv "$state/complete.new" "$state/complete") || return 1
+}
+
+# Only the cold action can create an arm. A daemon restart must keep its
+# identity and deadline, even when it has to put the guard back.
+_reconcile_cold_guard() {
+	[ "$PLATFORM" = router ] || return 0
+	# Before the first early-boot arm there is no guard to restore and no
+	# original deadline to check: stay quiet instead of logging every loop.
+	[ -d /run/surflare-bootlock ] || return 0
+	# Steady state: the handoff is published and the guard is gone. Do not take
+	# the shared policy lock every cycle just to confirm that.
+	# Only skip when the deadline check has also been accounted for: otherwise
+	# this fast path would be the last chance to schedule a lost alarm.
+	if [ -f /run/surflare-bootlock/complete ] && [ -f /run/surflare-bootlock/checked ] &&
+		! nft list table inet surflare_boot_lock >/dev/null 2>&1; then
+		return 0
+	fi
+	nft_apply_locked "reconcile cold guard" busybox ash -c '
+		. /etc/init.d/surflare-bootlock || exit 1
+		IFS= read -r id </proc/sys/kernel/random/boot_id || exit 1
+		[ -n "$id" ] || exit 1
+		state=/run/surflare-bootlock
+		rc=0
+		_boot_restore_missing_guard "$state" "$id" || rc=1
+		_boot_schedule "$state" "$id" || rc=1
+		exit "$rc"
+	' 9>&- 200>&- || return 1
+	# Finish an interrupted handoff. With the real killswitch armed the guard
+	# must stay gone, and exactly one completion record must exist; the release
+	# takes the lock itself, so it cannot run inside the locked subshell above.
+	if nft list chain inet killswitch forward 2>/dev/null | grep -q 'reject' &&
+		nft list chain inet killswitch output 2>/dev/null | grep -q 'reject'; then
+		if nft list table inet surflare_boot_lock >/dev/null 2>&1 ||
+			[ ! -f /run/surflare-bootlock/complete ]; then
+			_release_boot_guard || return 1
+		fi
+	fi
+	return 0
+}
 _install_killswitch() {
 	local _ks_tmp="/tmp/ks_install_$$.nft"
 	# Atomic table replacement: destroy + create in a single nft -f transaction.
@@ -5540,15 +5637,15 @@ NFTEOF
 		_clear_zoro_restore_stamp
 	fi
 
-	# Remove boot-time lockdown now that killswitch is armed.
-	# surflare-bootlock (S18) blocks LAN overseas traffic during the boot
-	# window before this watchdog starts; no longer needed once the real
-	# killswitch is in place.
-	if nft list table inet surflare_boot_lock >/dev/null 2>&1; then
-		if nft destroy table inet surflare_boot_lock 2>/dev/null; then
-			log "Boot lock removed: killswitch now armed"
-		else
+	# Remove boot-time lockdown now that killswitch is armed, and publish the
+	# release under the policy lock so the deadline check can verify it.
+	if _release_boot_guard; then
+		log "Boot lock removed: killswitch now armed"
+	else
+		if nft list table inet surflare_boot_lock >/dev/null 2>&1; then
 			log "WARN: boot lock still present after destroy attempt"
+		else
+			log "WARN: boot handoff could not be published"
 		fi
 	fi
 
@@ -11838,6 +11935,7 @@ while true; do
 		storm_sleep_pid=""
 		continue
 	fi
+	_reconcile_cold_guard || log "WARN: cold guard or original deadline check unconfirmed"
 	_zoro_polled_this_cycle=0
 	# Change 6: probe defer guard -- skip entire cycle when node_probe holds the session
 	if _probe_active; then
