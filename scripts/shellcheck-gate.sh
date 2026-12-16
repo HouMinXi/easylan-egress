@@ -5,9 +5,8 @@
 # scripts and the hotplug hook -- the files that run as root on every boot.  A
 # typo there (an empty assignment where 1 was meant) passed that gate for a week.
 #
-# Selection is by shebang, not by suffix, and only for files this tree installs:
-# the vendored copies under router/services (smartdns, early-detector) are
-# third-party and are not ours to fix.
+# Selection is by shebang, not by suffix, and only for files this tree installs.
+# Vendored third-party copies under router/services are not ours to fix.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 
