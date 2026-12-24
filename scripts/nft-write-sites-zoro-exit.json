@@ -98,41 +98,6 @@
     "reason": "handle-level delete inside the CLI locked mutation path (acquire_lock, fd 9)"
   },
   {
-    "id": "da3d3365d21c581d6a4e28f848223048fbfa6cf13846bdd8807026bbc0f8dbb8:3",
-    "owner": "do_on",
-    "command": "${NFT} delete rule inet sw_lan_tproxy prerouting handle ${h}",
-    "wrapped": false,
-    "reason": "handle-level delete inside the CLI locked mutation path (acquire_lock, fd 9)"
-  },
-  {
-    "id": "da3d3365d21c581d6a4e28f848223048fbfa6cf13846bdd8807026bbc0f8dbb8:4",
-    "owner": "do_on",
-    "command": "${NFT} delete rule inet sw_lan_tproxy prerouting handle ${h}",
-    "wrapped": false,
-    "reason": "handle-level delete inside the CLI locked mutation path (acquire_lock, fd 9)"
-  },
-  {
-    "id": "da3d3365d21c581d6a4e28f848223048fbfa6cf13846bdd8807026bbc0f8dbb8:5",
-    "owner": "do_on",
-    "command": "${NFT} delete rule inet sw_lan_tproxy prerouting handle ${h}",
-    "wrapped": false,
-    "reason": "handle-level delete inside the CLI locked mutation path (acquire_lock, fd 9)"
-  },
-  {
-    "id": "da3d3365d21c581d6a4e28f848223048fbfa6cf13846bdd8807026bbc0f8dbb8:6",
-    "owner": "do_on",
-    "command": "${NFT} delete rule inet sw_lan_tproxy prerouting handle ${h}",
-    "wrapped": false,
-    "reason": "handle-level delete inside the CLI locked mutation path (acquire_lock, fd 9)"
-  },
-  {
-    "id": "da3d3365d21c581d6a4e28f848223048fbfa6cf13846bdd8807026bbc0f8dbb8:7",
-    "owner": "do_on",
-    "command": "${NFT} delete rule inet sw_lan_tproxy prerouting handle ${h}",
-    "wrapped": false,
-    "reason": "handle-level delete inside the CLI locked mutation path (acquire_lock, fd 9)"
-  },
-  {
     "id": "dc9261f4824ce7cec32e63ea54a032dc5cee79052e67e04bfd83655f3936812a:1",
     "owner": "inspect_zoro_state",
     "command": "${NFT} list table inet ${_t}",
@@ -157,6 +122,13 @@
     "id": "2aa08c7a6484ec5a229f190af3f3a50e002044b21b7b0781a5ba7fd5eac8b944:1",
     "owner": "do_ensure",
     "command": "${NFT} delete rule inet sw_lan_tproxy prerouting handle ${h}",
+    "wrapped": false,
+    "reason": "handle-level delete inside the CLI locked mutation path (acquire_lock, fd 9)"
+  },
+  {
+    "id": "2952c2adfcb1f5a3874931c8c89516efa8b509911edc0859bb080d8d8867cf50:1",
+    "owner": "_unwind_forwarding",
+    "command": "${NFT} delete rule inet sw_lan_tproxy prerouting handle ${_h}",
     "wrapped": false,
     "reason": "handle-level delete inside the CLI locked mutation path (acquire_lock, fd 9)"
   }

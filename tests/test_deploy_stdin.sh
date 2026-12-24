@@ -13,7 +13,11 @@ cd "$(dirname "$0")/.." || exit 1
 DEPLOY="scripts/surflare_deploy.sh"
 fail=0
 
-ok() { echo "PASS: $1"; }
+pass=0
+ok() {
+	pass=$((pass + 1))
+	echo "PASS: $1"
+}
 bad() {
 	echo "FAIL: $1"
 	fail=1
@@ -43,10 +47,14 @@ export LOG RROOT
 mkdir -p "$REPO_COPY/scripts" "$REPO_COPY/router/services/procd" "$REPO_COPY/router/rule" \
 	"$REPO_COPY/router/lib"
 cp scripts/installed-files.list "$REPO_COPY/scripts/installed-files.list"
+# The audit refuses to judge retention without the Zoro inventory, so a staged
+# repo has to carry the second input the real tree carries.
+cp scripts/zoro-keep-paths.list "$REPO_COPY/scripts/zoro-keep-paths.list"
 cp router/lib/dns_transition.py "$REPO_COPY/router/lib/dns_transition.py"
 cp router/lib/smartdns_exit.py "$REPO_COPY/router/lib/smartdns_exit.py"
 cp router/zoro-exit "$REPO_COPY/router/zoro-exit"
 cp router/services/procd/surflare-bootlock "$REPO_COPY/router/services/procd/surflare-bootlock"
+cp router/services/procd/zoro-xray "$REPO_COPY/router/services/procd/zoro-xray"
 cp router/rule/hotplug-nftables-20-surflare-lan-tproxy "$REPO_COPY/router/rule/hotplug-nftables-20-surflare-lan-tproxy"
 cp router/rule/surflare-lan-tproxy.nft "$REPO_COPY/router/rule/surflare-lan-tproxy.nft"
 printf '#!/usr/bin/env bash\nNODE="x"\nTRANSIT="y"\n' >"$REPO_COPY/surflare_watchdog.sh"
@@ -296,6 +304,7 @@ fi
 # use the selected manifest and the same executable, including spaces.
 mkdir -p "$STUB/tree/scripts"
 printf 'data:/etc/fixture:644\n' >"$STUB/tree/scripts/installed-files.list"
+cp scripts/zoro-keep-paths.list "$STUB/tree/scripts/zoro-keep-paths.list"
 printf 'contents\n' >"$STUB/tree/data"
 cat >"$STUB/ssh wrapper" <<'EOF'
 #!/usr/bin/env bash
@@ -305,7 +314,10 @@ md5sum*)
 	printf 'DRIFT_TARGET %s\n' "$3" >>"$LOG"
 	printf '%s  /etc/fixture\n' "$(md5sum "$STUB/tree/data" | cut -d' ' -f1)"
 	;;
-*) printf '/etc/fixture\n' ;;
+*) {
+	printf '/etc/fixture\n'
+	sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$STUB/tree/scripts/zoro-keep-paths.list"
+} ;;
 esac
 EOF
 chmod +x "$STUB/ssh wrapper"
@@ -460,4 +472,9 @@ rm -f "$NEUT"
 
 bash -n "$DEPLOY" && ok "bash -n deploy" || bad "bash -n deploy"
 
+# A retired case used to be invisible here: only failures moved the exit code.
+[ "$pass" -eq 28 ] || {
+	echo "PASS count $pass != 28" >&2
+	fail=1
+}
 exit "$fail"

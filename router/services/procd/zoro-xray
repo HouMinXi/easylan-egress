@@ -1,0 +1,109 @@
+#!/bin/sh /etc/rc.common
+# shellcheck shell=ash
+# shellcheck disable=SC2034  # START/STOP/USE_PROCD are read by rc.common.
+START=96
+STOP=10
+USE_PROCD=1
+
+WAN_INTERFACE=wan
+# zoro-exit passes its own STATE_FILE through this variable when it starts the
+# service, so both halves of the switch read the same request.
+REQUESTED_STATE=${ZORO_STATE_FILE:-/etc/zoro-exit.requested}
+RELOAD_LOCK=/var/lock/zoro-exit.lock
+
+_requested_on() {
+	# A missing request is the supported "never enabled" state. Staying quiet
+	# here keeps a box without Zoro from logging on every WAN event.
+	[ -e "$REQUESTED_STATE" ] || [ -L "$REQUESTED_STATE" ] || return 1
+	if [ -L "$REQUESTED_STATE" ] || [ ! -f "$REQUESTED_STATE" ] || [ ! -r "$REQUESTED_STATE" ]; then
+		logger -t zoro-xray "requested state is unreadable or not a regular file; Xray stays stopped"
+		return 1
+	fi
+	local requested
+	requested=$(tr -d ' \r\n' 2>/dev/null <"$REQUESTED_STATE")
+	[ "$requested" = on ] && return 0
+	# "off" is a supported request and stays quiet; anything else is worth a line.
+	if [ "$requested" != off ]; then
+		logger -t zoro-xray "requested state is neither on nor off; Xray stays stopped"
+	fi
+	return 1
+}
+
+_register_instance() {
+	# zoro-exit rolls back only this fixed instance, never the whole service.
+	procd_open_instance instance1
+	procd_set_param command /usr/local/bin/xray run -config /etc/zoro-n100-primary.json
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+_publish_if_requested() {
+	_requested_on || return 0
+	# Register only while procd's instances object is open. Never open an
+	# instance from service_triggers, where it would become a malformed trigger.
+	_register_instance
+}
+
+start_service() {
+	_publish_if_requested
+}
+
+reload_service() {
+	# shellcheck disable=SC3043  # ash supports local; the sibling hooks rely on it
+	local _flock_rc
+	# rc.common already holds its procd service lock while calling this hook.
+	# Another holder (zoro-exit on/off/ensure or watchdog) holds the policy lock; if it
+	# owns that lock, skip publication so the existing instance stays running.
+	# A blocking wait here would invert lock order with zoro-exit's later stop.
+	#
+	# The probe is a regular builtin on purpose: a redirection failure on a
+	# special builtin such as ':' ends ash instead of reporting a status.
+	# A non-regular lock path is refused first: opening a FIFO for writing
+	# blocks, which inside rc.common's reload would hang the procd lock.
+	if [ -L "$RELOAD_LOCK" ] || { [ -e "$RELOAD_LOCK" ] && [ ! -f "$RELOAD_LOCK" ]; }; then
+		logger -t zoro-xray "$RELOAD_LOCK is not a regular file; leaving the instance untouched"
+		return 0
+	fi
+	if ! true 2>/dev/null >>"$RELOAD_LOCK"; then
+		logger -t zoro-xray "cannot open $RELOAD_LOCK; leaving the instance untouched"
+		return 0
+	fi
+	exec 9>>"$RELOAD_LOCK"
+	flock -n 9
+	_flock_rc=$?
+	# 1 means the policy lock is held. Anything else means the
+	# lock could not be taken for a reason we do not understand, which must not
+	# publish either, and must not pass silently.
+	case $_flock_rc in
+	0) ;;
+	1)
+		exec 9>&-
+		return 0
+		;;
+	*)
+		exec 9>&-
+		logger -t zoro-xray "flock failed ($_flock_rc) on $RELOAD_LOCK; leaving the instance untouched"
+		return 0
+		;;
+	esac
+	# Republish whenever the request is on. The payload always names instance1,
+	# so there is no empty set to guard against here, and skipping while the
+	# instance is down would be the one case the WAN trigger exists to repair.
+	# A request that is not on is handled by not publishing at all.
+	#
+	# The status is not propagated: rc.common's start() ends in an `if` with no
+	# else, so it reports 0 whatever start_service returned. A caller that needs
+	# the outcome asks procd, not this hook.
+	if _requested_on; then
+		start "$@"
+	fi
+	flock -u 9
+	exec 9>&-
+	return 0
+}
+
+service_triggers() {
+	procd_add_interface_trigger 'interface.*' "$WAN_INTERFACE" /etc/init.d/zoro-xray reload
+}

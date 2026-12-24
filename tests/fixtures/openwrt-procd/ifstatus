@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stand-in for OpenWrt ifstatus: emits a JSON body carrying the queued WAN up
+# value so the real script's jsonfilter pipeline has something to parse.
+printf '%s %s\n' ifstatus "$*" >>"${IFSTATUS_LOG:-/dev/null}"
+up=$(head -n 1 "${UP_QUEUE:?}")
+printf '{"up":%s}\n' "$up"

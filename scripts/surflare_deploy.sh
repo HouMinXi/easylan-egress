@@ -43,6 +43,7 @@ CORE_BUNDLE_KEYS=(
 	"router/zoro-exit"
 	"router/services/procd/surflare-watchdog"
 	"router/services/procd/surflare-bootlock"
+	"router/services/procd/zoro-xray"
 	"router/rule/hotplug-nftables-20-surflare-lan-tproxy"
 	"router/@MODE@/surflare-lan-tproxy.nft"
 )

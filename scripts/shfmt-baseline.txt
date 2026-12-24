@@ -4,7 +4,7 @@
 # Every number below depends on the shfmt version the gate runs, so that version is
 # pinned in .github/workflows/ci.yml (SHFMT_VERSION) and the CI job asserts it.
 62	diag-proxy-broken.sh
-432	install.sh
+0	install.sh
 2	laptop/services/openrc/surflare-early-detector
 6	laptop/services/openrc/surflare-watchdog
 295	laptop/surflare_early_detector.sh
@@ -34,7 +34,6 @@
 26	scripts/surflare-hk-24h-observer.sh
 20	scripts/surflare_drift_check.sh
 31	scripts/surflare_drop_init_backups.sh
-53	scripts/surflare_reinstall_router.sh
 2	scripts/surflare_rps_assert.sh
 24	scripts/surflare_upgrade_audit.sh
 29	scripts/test-diagnosis.sh
@@ -46,7 +45,8 @@
 2	surflare-update.sh
 25	surflare_l4_probe.sh
 51	surflare_log_health.sh
-2191	surflare_watchdog.sh
+2187	surflare_watchdog.sh
+0	tests/ded-exit-inject.sh
 304	tests/probe_rca_test.sh
 12	tests/test_b1_invariants.sh
 49	tests/test_cn_dns_direct.sh
@@ -61,7 +61,6 @@
 37	tests/test_dedicated_conf_node.sh
 51	tests/test_deploy_refuse.sh
 21	tests/test_derp_own_ip.sh
-30	tests/test_drift_check.sh
 40	tests/test_drop_init_backups.sh
 149	tests/test_dual_threshold.sh
 44	tests/test_dwell_storm.sh
@@ -80,7 +79,6 @@
 73	tests/test_node_sync_dedicated.sh
 151	tests/test_pin_hold.sh
 45	tests/test_prefix_filter.sh
-24	tests/test_reinstall_router.sh
 67	tests/test_rotation_pin.sh
 22	tests/test_rps_assert.sh
 28	tests/test_rps_hook.sh
@@ -110,4 +108,3 @@
 34	tests/test_v6_reject.sh
 30	tests/test_wake_hook_delegation.sh
 142	tests/test_watchdog_stamp.sh
-211	tests/test_zoro_mode_loss.sh

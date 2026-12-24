@@ -57,7 +57,11 @@ REPO_ROOT="$(pwd)"
 TMP="$(mktemp -d)"
 chmod 755 "$TMP"
 cleanup() {
-	rm -rf "$TMP" 2>/dev/null || true
+	if [ -z "${KEEP_TMP:-}" ]; then
+		rm -rf "$TMP" 2>/dev/null || true
+	else
+		printf 'kept=%s\n' "$TMP"
+	fi
 }
 trap cleanup EXIT
 
@@ -178,6 +182,9 @@ initscript="$1"
 action="${2:-help}"
 shift 2 2>/dev/null || shift $#
 USE_PROCD=0
+_rc_init_name="$(basename "$initscript")"
+_rc_init_target="$(readlink -f "$initscript" 2>/dev/null)"
+[ -n "$_rc_init_target" ] && _rc_init_name="$(basename "$_rc_init_target")"
 _PROCD_CMD=""
 procd_open_instance() { _PROCD_CMD=""; }
 procd_set_param() {
@@ -187,15 +194,32 @@ procd_set_param() {
     fi
 }
 procd_close_instance() {
-    if [ -n "$_PROCD_CMD" ]; then
+    if [ -n "$_PROCD_CMD" ] && [ "$_rc_init_name" != zoro-xray ]; then
         ( exec </dev/null >>/out/procd-watchdog.out 2>>/out/procd-watchdog.err; exec $_PROCD_CMD ) &
         printf '%s\n' "$!" >/run/procd_surflare_watchdog.pid
+    elif [ -n "$_PROCD_CMD" ]; then
+        printf '%s\n' "$_PROCD_CMD" >>/out/procd-zoro.out
+        # An identical procd instance update retains the existing process.
+        if [ -f /run/procd_zoro_xray.pid ]; then
+            _zoro_old=$(cat /run/procd_zoro_xray.pid)
+            if kill -0 "$_zoro_old" 2>/dev/null; then
+                return 0
+            fi
+        fi
+        # A second real xray would collide with the fixture instance on :7895.
+        ( exec </dev/null >>/out/procd-zoro.err 2>&1; exec /usr/bin/sleep 300 ) &
+        printf '%s\n' "$!" >/run/procd_zoro_xray.pid
     fi
 }
+procd_add_interface_trigger() {
+    printf '%s\n' "$*" >/out/procd-zoro-trigger
+}
 procd_kill() {
-    if [ -f /run/procd_surflare_watchdog.pid ]; then
-        _kp=$(cat /run/procd_surflare_watchdog.pid 2>/dev/null || true)
-        rm -f /run/procd_surflare_watchdog.pid
+    _kp_file=/run/procd_surflare_watchdog.pid
+    [ "$_rc_init_name" != zoro-xray ] || _kp_file=/run/procd_zoro_xray.pid
+    if [ -f "$_kp_file" ]; then
+        _kp=$(cat "$_kp_file" 2>/dev/null || true)
+        rm -f "$_kp_file"
         if [ -n "$_kp" ]; then
             kill "$_kp" 2>/dev/null || true
             _kw=0
@@ -210,6 +234,11 @@ procd_kill() {
     fi
 }
 boot() { start "$@"; }
+enable() {
+    mkdir -p /etc/rc.d
+    ln -sf "../init.d/$_rc_init_name" "/etc/rc.d/S${START:-99}${_rc_init_name}"
+    ln -sf "../init.d/$_rc_init_name" "/etc/rc.d/K${STOP:-0}${_rc_init_name}"
+}
 start() { start_service "$@"; }
 stop() {
     if command -v stop_service >/dev/null 2>&1; then
@@ -221,6 +250,13 @@ restart() {
     stop "$@"
     start "$@"
 }
+reload() {
+    if eval "type reload_service" 2>/dev/null >/dev/null; then
+        reload_service "$@"
+    else
+        restart "$@"
+    fi
+}
 . "$initscript"
 "$action" "$@"
 """,
@@ -228,10 +264,29 @@ restart() {
     )
     rc_common.chmod(0o755)
 
-    for svc in ("smartdns", "dnsmasq", "firewall", "zoro-xray"):
+    for svc in ("smartdns", "dnsmasq", "firewall"):
         p = Path("/etc/init.d") / svc
         p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         p.chmod(0o755)
+    Path("/usr/local/bin/xray").write_text(
+        "#!/bin/sh\n[ \"$1\" != -test ] || exit 0\nwhile :; do sleep 60; done\n", encoding="utf-8"
+    )
+    Path("/usr/local/bin/xray").chmod(0o755)
+    Path("/etc/zoro-n100-primary.json").write_text('{"test":"cold-start"}\n', encoding="utf-8")
+    Path("/etc/zoro-exit.requested").write_text("on\n", encoding="utf-8")
+    Path("/usr/local/bin/xray").unlink()
+    Path("/usr/local/bin/xray").symlink_to("/fixture-xray")
+    Path("/usr/local/bin/jsonfilter").write_text(
+        "#!/usr/bin/env python3\nimport json,sys\n"
+        "for line in sys.stdin:\n"
+        "  if line.strip(): print(str(json.loads(line).get('up','')).lower())\n", encoding="utf-8"
+    )
+    Path("/usr/local/bin/jsonfilter").chmod(0o755)
+    Path("/usr/local/bin/ifstatus").write_text(
+        "#!/bin/sh\nprintf '{\"up\":%s}\\n' \"$(cat /run/zoro-wan-up)\"\n", encoding="utf-8"
+    )
+    Path("/usr/local/bin/ifstatus").chmod(0o755)
+    Path("/run/zoro-wan-up").write_text("false\n", encoding="utf-8")
 
     wd_txt = Path("/repo/surflare_watchdog.sh").read_text(encoding="utf-8", errors="replace")
     node_ln = next((l for l in wd_txt.splitlines() if l.startswith("NODE=")), 'NODE=""')
@@ -261,6 +316,16 @@ restart() {
     dep = cmd("/bin/bash", "/repo/scripts/surflare_deploy.sh", "--repo", "/repo", "--mode", "rule", "--no-restart", env=dep_env, wait=25)
     rel_id = Path("/etc/surflare/bundle-version").read_text(encoding="utf-8").strip()
     rel_root = Path(f"/etc/surflare/releases/{rel_id}")
+    # The installed production branch deliberately ignores test environment
+    # overrides. Point this isolated installed copy at its real local receiver
+    # so the new first-arming probe travels through the fixture SOCKS listener.
+    zoro_installed = rel_root / "usr/bin/zoro-exit"
+    zoro_installed.write_text(
+        zoro_installed.read_text(encoding="utf-8").replace(
+            "PROBE_URL=https://www.gstatic.com/generate_204",
+            f"PROBE_URL=http://{DEST_EXT}:8443/generate_204",
+        ), encoding="utf-8",
+    )
     install_layout_ok = (
         dep.returncode == 0
         and Path("/etc/surflare/current").is_symlink()
@@ -474,6 +539,7 @@ threading.Event().wait()
             ZORO_LOGGER=str(logger_bin),
             ZORO_CONFIG="/etc/zoro-n100-primary.json",
             ZORO_MODE_CONF="/etc/surflare/mode.conf",
+            ZORO_PROBE_URL=f"http://{DEST_EXT}:8443/generate_204",
         )
         cmd("/etc/init.d/surflare-watchdog", "start", env=rt_env)
 
@@ -710,6 +776,95 @@ threading.Event().wait()
             and (os.readlink("/etc/surflare/current") == f"releases/{rel2}")
         )
         cmd("/etc/init.d/surflare-watchdog", "stop", env=rt_bb_env, must=False)
+        # Boot enrolment is a separate step from putting the file in /etc/init.d,
+        # and the rc.d slot comes from the installed script's own START value.
+        cmd("/etc/init.d/zoro-xray", "enable", env=rt_bb_env)
+        zoro_boot_link = (
+            os.path.islink("/etc/rc.d/S96zoro-xray")
+            and os.path.lexists("/etc/rc.d/S96zoro-xray")
+            and os.path.exists("/etc/rc.d/S96zoro-xray")
+            and os.path.realpath("/etc/rc.d/S96zoro-xray") == os.path.realpath("/etc/init.d/zoro-xray")
+            and not os.path.lexists("/etc/rc.d/S95zoro-xray")
+        )
+        zoro_env = dict(rt_bb_env)
+        cmd("/etc/init.d/zoro-xray", "service_triggers", env=zoro_env)
+        trigger_txt = (O / "procd-zoro-trigger").read_text(encoding="utf-8") if (O / "procd-zoro-trigger").exists() else ""
+        # Admission is controlled by the requested state, not WAN readiness.
+        # A cold boot must publish the managed instance so procd owns recovery.
+        Path("/run/zoro-wan-up").write_text("false\n", encoding="utf-8")
+        cmd("/etc/rc.d/S96zoro-xray", "boot", env=zoro_env)
+        zoro_boot_registered = (
+            Path("/run/procd_zoro_xray.pid").is_file()
+            and (O / "procd-zoro.out").is_file()
+        )
+        # The interface event procd fires after the WAN comes up runs the
+        # recorded trigger command, which republishes start_service.
+        Path("/run/zoro-wan-up").write_text("true\n", encoding="utf-8")
+        cmd("/etc/rc.d/S96zoro-xray", "reload", env=zoro_env)
+        zoro_pid_txt = Path("/run/procd_zoro_xray.pid").read_text(encoding="utf-8").strip() if Path("/run/procd_zoro_xray.pid").is_file() else ""
+        zoro_cmd_lines = (O / "procd-zoro.out").read_text(encoding="utf-8").splitlines() if (O / "procd-zoro.out").is_file() else []
+        zoro_cmd_txt = zoro_cmd_lines[-1] if zoro_cmd_lines else ""
+        zoro_ready_started = (
+            zoro_pid_txt.isdigit()
+            and pid_alive(zoro_pid_txt)
+            and zoro_cmd_txt == "/usr/local/bin/xray run -config /etc/zoro-n100-primary.json"
+        )
+        cmd("/etc/init.d/zoro-xray", "reload", env=zoro_env)
+        Path("/run/zoro-wan-up").write_text("false\n", encoding="utf-8")
+        zoro_down_result = cmd("/etc/init.d/zoro-xray", "reload", env=zoro_env, must=False)
+        zoro_pid_after_down = Path("/run/procd_zoro_xray.pid").read_text(encoding="utf-8").strip() if Path("/run/procd_zoro_xray.pid").is_file() else ""
+        zoro_after_down = (
+            zoro_down_result.returncode == 0
+            and zoro_pid_after_down == zoro_pid_txt
+            and zoro_pid_after_down.isdigit() and pid_alive(zoro_pid_after_down)
+            and zoro_cmd_txt in (O / "procd-zoro.out").read_text(encoding="utf-8")
+        )
+        (O / "zoro-down-state.json").write_text(json.dumps({
+            "rc": zoro_down_result.returncode,
+            "stdout": zoro_down_result.stdout,
+            "stderr": zoro_down_result.stderr,
+            "before_pid": zoro_pid_txt,
+            "after_pid": zoro_pid_after_down,
+            "alive": pid_alive(zoro_pid_after_down),
+            "command": (O / "procd-zoro.out").read_text(encoding="utf-8"),
+            "wan": cmd("/usr/local/bin/ifstatus", "wan", must=False).stdout,
+        }, indent=2) + "\n", encoding="utf-8")
+        Path("/run/zoro-wan-up").write_text("true\n", encoding="utf-8")
+        cmd("/etc/init.d/zoro-xray", "reload", env=zoro_env)
+        zoro_after_up = (
+            Path("/run/procd_zoro_xray.pid").read_text(encoding="utf-8").strip() == zoro_pid_txt
+            and pid_alive(zoro_pid_txt)
+        )
+        cmd("/etc/init.d/zoro-xray", "stop", env=rt_bb_env, must=False)
+        zoro_stopped = (
+            not Path("/run/procd_zoro_xray.pid").exists()
+            and not pid_alive(zoro_pid_txt)
+        )
+        Path("/etc/zoro-exit.requested").write_text("off\n", encoding="utf-8")
+        (O / "procd-zoro.out").unlink(missing_ok=True)
+        cmd("/etc/rc.d/S96zoro-xray", "boot", env=zoro_env)
+        zoro_off_refused = (
+            not Path("/run/procd_zoro_xray.pid").exists()
+            and not (O / "procd-zoro.out").exists()
+        )
+        zoro_boot_ok = (
+            zoro_boot_link and zoro_stopped and zoro_after_down and zoro_after_up
+            and 'interface.* wan /etc/init.d/zoro-xray reload' in trigger_txt
+            and zoro_boot_registered and zoro_ready_started and zoro_off_refused
+        )
+        (O / "zoro-boot-state.json").write_text(json.dumps({
+            "boot_link": zoro_boot_link,
+            "trigger": trigger_txt,
+            "boot_registered": zoro_boot_registered,
+            "ready_started": zoro_ready_started,
+            "ready_pid": zoro_pid_txt,
+            "ready_command": zoro_cmd_txt,
+            "stopped": zoro_stopped,
+            "off_refused": zoro_off_refused,
+            "wan_down_pid_preserved": zoro_after_down,
+            "wan_up_pid_preserved": zoro_after_up,
+        }, indent=2) + "\n", encoding="utf-8")
+        Path("/etc/zoro-exit.requested").write_text("on\n", encoding="utf-8")
         cmd(NFT, "flush", "ruleset", must=False)
 
         # Phase 5: Fix-site bug-injection teeth. The defect this guard exists to
@@ -747,6 +902,7 @@ threading.Event().wait()
                     "s95_handoff_and_traffic_ok": s95_traffic_ok and dns_saw_proxy_exit and _wd_stopped_clean,
                     "hotplug_reload_ok": hotplug_reload_ok,
                     "flush_recover_ok": flush_recover_ok,
+                    "zoro_boot_ok": zoro_boot_ok,
                     "remote_root_empty_proc_and_lock_drain_ok": unpinned_proc_refused and proc_dead_pid_upgrade_ok and instance_lock_drain_ok,
                     "injection_caught": inj_self_destructed,
                 },
@@ -883,7 +1039,8 @@ check_field "s95_handoff_and_traffic_ok" "installed S95 surflare-watchdog self-p
 check_field "hotplug_reload_ok" "installed 20-surflare-lan-tproxy self-pins across firewall reload and preserves LAN TCP+DNS via Xray"
 check_field "flush_recover_ok" "live pinned surflare_watchdog.sh recovers unannounced sw_lan_tproxy flush and restores client traffic"
 check_field "remote_root_empty_proc_and_lock_drain_ok" "REMOTE_ROOT='' /proc fallback with dead pidfile, BusyBox flock, and instance.lock drain pass"
+check_field "zoro_boot_ok" "installed S96 zoro-xray registers on requested state before WAN and honors requested off"
 check_field "injection_caught" "injection (bootlock retired retention neutered) self-destructs lock on timeout -- teeth proven"
 
 echo "RESULT: $pass passed, $fail failed"
-[ "$fail" -eq 0 ] && [ "$pass" -eq 7 ]
+[ "$fail" -eq 0 ] && [ "$pass" -eq 8 ]

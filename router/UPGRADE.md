@@ -28,17 +28,56 @@ the upgrade is the worst day to rediscover it.
 1. `scripts/surflare_reinstall_router.sh` -- installs every file listed in
    `scripts/installed-files.list` at its destination with its mode, enables the
    router init scripts, restores the cron entries and the sysupgrade keep
-   entries, applies the backlog and asserts the receive spread. The manual Zoro
-   switch `/usr/bin/zoro-exit` is not enabled at boot; its xray service,
-   `/etc/init.d/zoro-xray`, `/etc/zoro-n100-primary.json`, and
-   `/usr/local/bin/xray` are not part of this tree and must be restored
-   separately before `zoro-exit on`. Add all four to `/etc/sysupgrade.conf`
-   or a sysupgrade will remove them. The requested-state file
-   `/etc/zoro-exit.requested` is also kept there.
+   entries, applies the backlog and asserts the receive spread. `/usr/bin/zoro-exit`
+   is a CLI and is not enabled at boot; its companion `/etc/init.d/zoro-xray`
+   service is enrolled at `S96` and gates instance publication on the requested
+   state, without waiting for WAN readiness. Requested `off` keeps the instance
+   stopped. `install.sh` and `scripts/surflare_reinstall_router.sh` enroll the
+   service unconditionally; the request gates instance publication, not boot-link
+   creation. `/etc/zoro-n100-primary.json` and `/usr/local/bin/xray` are site
+   payload and must be restored separately before `zoro-exit on`. The reinstall
+   preserves every path in `scripts/zoro-keep-paths.list` -- the service script,
+   the `S96` boot link, the requested-state file, the client config, the Xray
+   binary and `/usr/bin/zoro-exit` -- in `/etc/sysupgrade.conf`, and
+   `scripts/surflare_upgrade_audit.sh` checks the same inventory, which also
+   carries `/etc/surflare/` because a bundle deploy turns `/etc/init.d/zoro-xray`
+   into a symlink through it. After an upgrade confirm both links resolve
+   (`test -e "$(readlink -f /etc/init.d/zoro-xray)"` and `test -e /etc/rc.d/S96zoro-xray`),
+   since a present but dangling link satisfies the audit.
+   An existing box keeps running the definition procd registered at boot until
+   the service is re-registered. Two things have to be true before that is worth
+   doing, and neither is checked by anything:
+   - `/etc/zoro-exit.requested` must read `on`. The new unit gates instance
+     publication on that file, so on a box whose old unit ran without it (the
+     pre-change service was request-blind), `reload` publishes nothing
+     and stops nothing (the already running old instance keeps serving until a
+     restart or reboot), so a port check right after `reload` can look healthy
+     and the box only drops to Surflare at the next restart or reboot. Read the file first; if it is absent, contains `off`, or is
+     unreadable/corrupt (empty, partial, or a symlink), settle it before
+     continuing: run `zoro-exit off` (replaces the record atomically) or, if
+     the intended switch is `on`, `zoro-exit on --force`, and observe it
+     succeed. With managed SmartDNS, plain `zoro-exit on` also refuses a record whose value is unknown (on unmanaged DNS it overwrites a corrupt regular file).
+   - The instance name is not a concern: procd names the first instance of a
+     service `instance1` even when the script does not, so `stop instance1`
+     addresses the old instance too.
+   Then re-register with `/etc/init.d/zoro-xray reload`, which republishes under
+   the existing request without probing the uplink, or reboot. A `reload` that
+   meets a running `off` (which holds the shared policy lock) publishes nothing
+   and logs nothing, so run it again once the switch has settled. Do not use `off`
+   then `on` for this: `on` probes the uplink, and after `off` the prior request is
+   `off`, so a failed probe restores `off` and removes this attempt's forwarding
+   and listener, leaving a box whose request is `off` and whose later boots
+   publish nothing.
+   Confirm with `zoro-exit status` (`mode=on`, `xray_listening=yes`, `order=ok`)
+   and `netstat -ltn | grep 7895`. The `:10800` check in the health list below is
+   the Surflare port and stays green whether or not Zoro is running.
 2. `scripts/surflare_drift_check.sh` -- every file must read `match`.
 3. `scripts/surflare_upgrade_audit.sh` -- the new box must keep them next time.
 4. Health: `/etc/init.d/surflare-watchdog status`, `nft list tables`,
-   `netstat -ltn | grep 10800`, egress country, `dmesg | grep -i error`.
+   `netstat -ltn | grep 10800`, `netstat -ltn | grep 7895`, `zoro-exit status`,
+   egress country, `dmesg | grep -i error`. The `:10800` listener belongs to
+   Surflare and answers whether or not Zoro is up, so it cannot stand in for the
+   `:7895` check.
 
 ## Recovering an incomplete direct-file reinstall
 

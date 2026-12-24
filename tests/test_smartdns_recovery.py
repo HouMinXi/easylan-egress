@@ -1241,6 +1241,7 @@ PY
             )
             res_dm = self.run_shell(script_dm)
             self.assertEqual(res_dm.returncode, 0, res_dm.stderr + res_dm.stdout)
+            self.assertTrue(dm_log.is_file(), "dead dnsmasq was not restarted")
             self.assertEqual(dm_log.read_text().splitlines(), ["restart"], res_dm.stdout)
             self.assertFalse(sd_log.exists())
 
