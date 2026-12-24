@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-PROCD_SMARTDNS = ROOT / "router" / "services" / "procd" / "smartdns"
+SMARTDNS_INIT_FIXTURE = ROOT / "tests" / "fixtures" / "smartdns-init"
 PROBE_SCRIPT = ROOT / "scripts" / "easylan_client_probe.py"
 WATCHDOG_PATH = ROOT / "surflare_watchdog.sh"
 
@@ -1383,7 +1383,7 @@ def _inner_orchestrator(args: argparse.Namespace) -> int:
     Path("/var/run").mkdir(parents=True, exist_ok=True)
     Path("/etc/rc.common").write_text(RC_COMMON_SH, encoding="utf-8")
     Path("/etc/rc.common").chmod(0o755)
-    Path("/etc/init.d/smartdns").write_text((repo_dir / "router" / "services" / "procd" / "smartdns").read_text(encoding="utf-8"), encoding="utf-8")
+    Path("/etc/init.d/smartdns").write_text(SMARTDNS_INIT_FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
     Path("/etc/init.d/smartdns").chmod(0o755)
     Path("/etc/init.d/dnsmasq").write_text(DNSMASQ_INIT_SH, encoding="utf-8")
     Path("/etc/init.d/dnsmasq").chmod(0o755)

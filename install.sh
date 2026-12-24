@@ -275,16 +275,9 @@ procd)
 
 runit)
 
-    # SmartDNS: deploy patched init.d (auto_set_dnsmasq guard)
-    # Fixes: crash loop when redirect='redirect' + auto_set_dnsmasq=0
-    # (init.d unconditionally sets port=53, conflicts with dnsmasq)
-    # NOTE: this copies a procd init script; runit deployments would need
-    # a runit service definition instead (not implemented -- N100 is procd-only)
-    if [ -f "$SVC_ROUTER/procd/smartdns" ]; then
-        cp "$SVC_ROUTER/procd/smartdns" /etc/init.d/smartdns
-        chmod 755 /etc/init.d/smartdns
-        /etc/init.d/smartdns enable || true
-    fi
+    # SmartDNS: a runit host does not use procd init scripts, so install.sh
+    # never places one. The vendored procd copy this used to install was
+    # dropped; /etc/init.d/smartdns belongs to the smartdns package.
     # Remove redundant smartdns-custom (tries to start 2nd instance, crash loop)
     rm -f /etc/init.d/smartdns-custom
     rm -f /etc/rc.d/*smartdns-custom*
