@@ -153,6 +153,7 @@ CORE_DESTS=(
 	"/usr/bin/zoro-exit:router/zoro-exit:755"
 	"/etc/init.d/surflare-watchdog:router/services/procd/surflare-watchdog:755"
 	"/etc/init.d/surflare-bootlock:router/services/procd/surflare-bootlock:755"
+	"/etc/init.d/zoro-xray:router/services/procd/zoro-xray:755"
 	"/etc/hotplug.d/nftables/20-surflare-lan-tproxy:router/rule/hotplug-nftables-20-surflare-lan-tproxy:755"
 	"/etc/surflare-lan-tproxy.nft:router/rule/surflare-lan-tproxy.nft:644"
 )
@@ -1988,10 +1989,11 @@ core = {
     "router/services/procd/surflare-bootlock",
     "router/services/procd/surflare-watchdog",
     "router/@MODE@/surflare-lan-tproxy.nft",
+    "router/services/procd/zoro-xray",
     "router/rule/hotplug-nftables-20-surflare-lan-tproxy",
 }
 keep = [l for l in open(p, encoding="utf-8") if l.strip() and not l.startswith("#") and l.split(":")[0] in core]
-assert len(keep) == 8
+assert len(keep) == 9
 open(p, "w", encoding="utf-8").writelines(keep)
 PYEOF
 cp -rp "$V1_REPO/." "$_exp_r1/"

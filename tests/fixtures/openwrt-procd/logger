@@ -1,0 +1,2 @@
+#!/bin/sh
+printf 'logger: %s\n' "$*" >>"${LOGGER_LOG:-/dev/null}"

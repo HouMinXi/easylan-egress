@@ -28,12 +28,12 @@ When `/etc/zoro-exit.requested` cannot be read reliably, `on --repair` exits `3`
 
 ### Deactivation (`off`) and Exit `5`
 
-`off` removes the Zoro `tproxy` classifier rule, removes `fwmark 0x2` / table `101` routing, clears shared-chain Zoro DNS exemptions, and stops `/etc/init.d/zoro-xray`.
+`off` removes the Zoro `tproxy` classifier rule, removes `fwmark 0x2` / table `101` routing, clears shared-chain Zoro DNS exemptions, and stops the `instance1` member of `/etc/init.d/zoro-xray`.
 
 - In `SESSION_MODE=surflare`, `off` exits with an error when the Surflare `:10800` rule is absent (for example, during a tombstone) unless you pass `--force`.
 - In `SESSION_MODE=retired`, `off` requires both the `surflare-retired` IPv4 TCP reset anchor and an active `inet killswitch` table unless you pass `--force`.
 - When `nft` output cannot be read, `off` exits with an error even when you pass `--force` so it does not stop `zoro-xray` while `nftables` keeps directing LAN TCP to `:7895`.
-- When stopping `zoro-xray` fails after clearing rules cleanly, `off` exits `5` with `reason=service-stop-failed` (`4` stays reserved for lock contention or `no-table` / `xray` deferral).
+- When stopping `zoro-xray` fails after clearing rules cleanly, `off` exits `5` with `reason=service-stop-failed` (`4` from `off` stays reserved for lock contention; `ensure` and `on` also use `4` for `no-table` / `xray` / `uplink` / `dns` deferral).
 
 ## Read-Only Health Inspection (`status` and `check`)
 
@@ -61,9 +61,65 @@ Summary of `zoro-exit` return codes across `check`, `status`, `ensure`, and `off
 | `0` | Healthy requested `on` state or deliberate clean `off` |
 | `1` | Broken `on` state, `mode=lost` with intact tables, `off` residue, or failed `ensure` repair (`rules`, `route`, `anchor`, `data`, `cleanup`, `lock`) |
 | `2` | Invalid command-line interface (CLI) usage or arguments |
-| `3` | Unreadable `nft` or route state (`reason=nft-or-route`) or unrecognized/unreadable `/etc/zoro-exit.requested` (`mode=unknown`) |
-| `4` | Lock contention (`health=busy` after about four seconds) or `reason=no-table` / `reason=xray` (`health=deferred`, `mode=lost`) |
-| `5` | `zoro-exit off` cleared rules cleanly, but `/etc/init.d/zoro-xray stop` failed (`reason=service-stop-failed`) |
+| `3` | Unreadable `nft` or route state (`reason=nft-or-route`), unrecognized/unreadable `/etc/zoro-exit.requested` (`mode=unknown`, `reason=request` from `ensure`, and `reason=request-unreadable` from `on --repair`), or a failing DNS configuration verdict (`reason=dns-configuration` from `ensure` and `on --repair`) |
+| `4` | Lock contention (bounded by the command's lock wait policy) or deferred recovery (`health=deferred`, `reason=no-table` / `xray` / `uplink` / `dns`). The `ensure` command prints `health=busy` on lock contention; `on` and `off` log the contention without emitting that field. `status` and `check` report `mode=lost` when the requested-on state has no inspected chains. |
+| `5` | `zoro-exit off` cleared rules cleanly, but stopping `instance1` reported failure (`reason=service-stop-failed`). The OpenWrt service script's `stop` ends in an `if` with no `else` and reports 0 whatever procd answered, so this fires only for a service script that returns a status itself; otherwise `status` and `check` carry the outcome. |
+
+## Cold Start
+
+The service uses `START=96`, after the watchdog's `START=95`. During boot it
+reads `/etc/zoro-exit.requested` after deleting ASCII spaces, carriage returns
+and newlines; the remaining text must be exactly `on`. An absent or unreadable
+file leaves it stopped.
+With requested `on`, `start_service` registers the unchanged Xray command
+without consulting WAN readiness. The procd respawn policy owns process
+recovery. `off`, an absent file, and an unreadable or unrecognized value leave
+it stopped. `service_triggers` separately registers the WAN interface event;
+a later event invokes `reload_service` under the existing procd lock and
+republishes the same managed instance when requested state is `on`. If it is
+not `on`, no Xray instance is registered. While `zoro-exit` holds the shared
+policy lock (for `on`, `off`, or `ensure`, or watchdog `nft_apply_locked`), the hook publishes nothing and returns 0 so
+the running instance is left alone; a lock file it cannot open is logged and
+also publishes nothing. Upstream Xray health is not implied.
+The trigger hook only registers interface events and never creates an instance
+outside procd's `instances` object.
+
+The service file is installed by the direct reinstall flow. The versioned
+bundle also ships that file, but bundle activation does not create or enable
+`/etc/rc.d/S96zoro-xray`; the link is established by `install.sh` or
+`scripts/surflare_reinstall_router.sh`. Keeping the unit across an upgrade
+needs both `/etc/init.d/zoro-xray` and, when a bundle deploy made that file a
+symlink through `/etc/surflare/current`, `/etc/surflare/` itself. Both are in
+`scripts/zoro-keep-paths.list` and therefore in `/etc/sysupgrade.conf`, and
+the upgrade audit checks that list. The requested-state file is on that list
+too. Enabling does not restart an already running
+Xray. The watchdog remains the repair fallback if the listener is lost.
+
+`on` records its request atomically before the uplink probe and DNS/route
+activation; failure restores the prior request value (for a prior regular or absent file; a prior symlink/non-regular record replaced under `on --force` is removed on failure rather than recreated). It keeps an already working forwarding set (prior request `on`, an untouched
+classifier rule, its policy route and a live listener) and otherwise removes
+this CLI's classifier rules and owned DNS rules and the policy route (when
+either half is present). It stops a listener only when this attempt started
+it AND the prior request was not `on` — under a prior `on` the watchdog's
+SmartDNS controller targets `zoro`, so stopping the listener would leave
+`127.0.0.1:7890` closed while SmartDNS still routes foreign DNS through it.
+Restoring the prior intent never switches SmartDNS to `zoro` while that
+listener is down; it switches to the fallback mode instead.
+When the service or config payload itself is missing and nothing is
+listening, it also moves DNS to the fallback mode so name resolution follows
+the forwarding. An unreadable or corrupt request record (`unknown`) can be replaced without
+deleting it by hand: `off` writes its temporary file and renames it over the
+record (`mv` replaces a symlink itself, never its target), and `on --force`
+is allowed past the prior-intent preflight. Plain `on` without `--force` refuses a
+non-regular/symlink record and, when DNS is controller-managed, also refuses an
+unrecognized value; on unmanaged DNS plain `on` overwrites a corrupt regular
+file with `on`. `on --repair` refuses an unreadable record in all cases. `off`
+atomically records its request before changing DNS, then prepares replacement
+DNS before deleting forwarding; write, DNS, interruption or cleanup-verification
+failure restores the previous request and retains the listener. A repair whose
+DNS controller returns `deferred:dns` keeps the listener it restored, removes
+only forwarding installed by that attempt, and leaves a previously healthy set
+untouched while asynchronous activation continues.
 
 ## Two Rule Ownership Models
 
@@ -76,12 +132,15 @@ Rules carrying operator-added `counter` or `log` statements still match ownershi
 
 ## Shared Lock and Watchdog Daemon Restoration
 
-The CLI and watchdog serialize mutations on `/var/lock/zoro-exit.lock` (`nft_apply_locked`):
+The CLI and watchdog serialize mutations on `/var/lock/zoro-exit.lock`.
+`zoro-exit` takes this lock with its own `flock`; watchdog nft writes use the
+separate `nft_apply_locked` wrapper where the source inventory enrolls them.
+`zoro-exit` holds the lock across its whole run; `nft_apply_locked` holds it across each enrolled write call rather than across multi-command transactions.
 
-- `zoro-exit ensure` re-reads `/etc/zoro-exit.requested` under lock and outputs `health=ok`, `repaired` (`data`, `route`, `missing`, `misplaced`), `off`, `cleaned`, `deferred`, `busy`, `unknown`, or `failed`. It never writes intent, starts `zoro-xray`, or probes upstream exits.
+- `zoro-exit ensure` re-reads `/etc/zoro-exit.requested` under lock and outputs `health=ok`, `repaired` (`data`, `route`, `missing`, `misplaced`), `off`, `cleaned`, `deferred`, `busy`, `unknown`, or `failed`. It never writes intent or starts `zoro-xray`. Before newly arming forwarding from nothing, it probes the SOCKS5 upstream; `health=deferred` with `reason=uplink` adds no route or rule when that probe fails. Repairing an already armed rule set (route, order or DNS) does not wait for that probe, because a diverting rule without its route is an outage. `health=unknown` can be emitted with `reason=request`, `reason=dns-configuration` or `reason=nft-or-route`. `on --repair` reports `health=unknown` with `reason=request-unreadable` for an unreadable request record.
 - Cleanup under `ensure` checks a full hierarchy snapshot across all four owned chains and both policy-routing components so no partial residue remains. A missing `sw_lan_tproxy` table does not block clearing stale Zoro DNS rules in `surflare` or `killswitch`.
-- The watchdog invokes `ensure` (bounded by `ZORO_RESTORE_TIMEOUT=25s` plus a one-second kill grace) when rule shape, order, routes, DNS rules, or listener state drift. Only a `deferred:xray` dead-listener verdict triggers explicit `on --repair`, which re-checks intent under lock so a concurrent manual `off` wins; if `on --repair` fails with a non-`4` exit code, the daemon bypasses the deferral counter and pages immediately. Exit `3` (`unknown`) clears `_zoro_rstamp`.
-- Normal `ensure` repairs throttle at `300s` (bypassed on contention, `no-table`, `deferred:xray`, `unknown`, or timeout). Reaching 20 consecutive identical exit-`4` deferrals logs `cause=` locally and sends a static out-of-band Zoro mode-loss alert (note: the alert payload omits the local deferral cause string).
+- The watchdog invokes `ensure` (bounded by `ZORO_RESTORE_TIMEOUT=25s` plus a one-second kill grace; `ensure` has no TERM trap to run, while `on --repair` unwinds on TERM and is given 165 seconds after TERM before SIGKILL (25 + 165 = 190 s worst case). Its signal handler restores the prior request file and unwinds forwarding (`nft`/`ip`/`procd`, seconds), or keeps a healthy inherited overlay (prior request `on`); it deliberately does not start a SmartDNS transaction inside the signal handler, because ash defers traps until a foreground child exits and a 150 s restore started late would be SIGKILLed mid-restart. Instead the watchdog's SmartDNS controller, which derives its target from the restored request file, converges the resolver on its next pass) when rule shape, order, routes, DNS rules, or listener state drift. Only a `deferred:xray` dead-listener verdict triggers explicit `on --repair`, which re-checks intent under lock so a concurrent manual `off` wins; if `on --repair` fails with a non-`4` exit code, the daemon pages without waiting for the deferral counter, except when the repair reports `health=deferred` with `reason=uplink` (uplink probe failure): that is counted as an `uplink` deferral so a boot race does not page on attempt 1 or freeze recovery for 300 s. Uplink deferrals also clear `_zoro_rstamp` at the 20th strike so they never enter the 300 s restore-stamp suppression (repeat pages are throttled by the 1 h `zoro_mode_lost.stamp`). Exit `3` (`unknown`) clears `_zoro_rstamp` and never pages.
+- Normal `ensure` repairs throttle at `300s` (bypassed on contention, `no-table`, `deferred:xray`, `deferred:dns`, `deferred:uplink`, `unknown`, or timeout). Reaching 20 consecutive identical exit-`4` deferrals logs `cause=` locally and sends a static out-of-band Zoro mode-loss alert (note: the alert payload omits the local deferral cause string). For `deferred:uplink` the page text names the failing uplink and states that no new Zoro forwarding was armed (it does not claim tproxy was rebuilt), because the separate uplink alert requires the Zoro rule and cannot report an unarmed switch.
 - While `/etc/zoro-exit.requested` is `on`, the daemon probes the Zoro SOCKS uplink every `ZORO_UPLINK_INTERVAL=300s`, including during Surflare storm cooldowns. Alerts report `surflare: Zoro uplink down` (`HTTP <code> (curl exit <rc>)`) only after matching the full classifier data rule (`iifname br-lan`, IPv4 TCP, `tproxy ip to :<ZORO_TPROXY_PORT>`, `meta mark set <ZORO_TPROXY_MARK>`, `ct mark set 0x00000200`), pinned byte-for-byte in `tests/test_zoro_uplink_alert.sh`.
 
 ## Lock-Coverage Inventory and Enforcement (`check-nft-locked-writes.sh`)

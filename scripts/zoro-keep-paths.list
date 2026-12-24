@@ -1,0 +1,12 @@
+# Zoro paths generated or managed outside installed-files.list.
+# Keep this inventory shared by install, reinstall and upgrade audit.
+/etc/init.d/zoro-xray
+/etc/rc.d/S96zoro-xray
+/etc/zoro-exit.requested
+/etc/zoro-n100-primary.json
+/usr/local/bin/xray
+/usr/bin/zoro-exit
+# A bundle deploy turns every installed init script into a symlink through this
+# directory, so keeping /etc/init.d/* without it leaves the boot links dangling
+# after an upgrade. Site configuration lives here too.
+/etc/surflare/

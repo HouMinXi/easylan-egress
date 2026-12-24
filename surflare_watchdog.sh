@@ -1618,8 +1618,8 @@ _smartdns_exit_mode() {
 	local _request=unset _session="${SESSION_MODE:-surflare}"
 	local _state="${ZORO_STATE_FILE:-/etc/zoro-exit.requested}"
 	if [ -e "$_state" ] || [ -L "$_state" ]; then
-		[ -f "$_state" ] && [ -r "$_state" ] || return 3
-		_request=$(tr -d ' \r' <"$_state") || return 3
+		[ ! -L "$_state" ] && [ -f "$_state" ] && [ -r "$_state" ] || return 3
+		_request=$(tr -d ' \r\n' <"$_state") || return 3
 	fi
 	case "$_session:$_request" in
 	surflare:on | retired:on) printf 'zoro\n' ;;
@@ -1913,6 +1913,10 @@ _manage_smartdns() {
 		return $?
 	fi
 	local _lock="${SURFLARE_NFT_LOCK:-/var/lock/zoro-exit.lock}"
+	if [ -L "$_lock" ] || { [ -e "$_lock" ] && [ ! -f "$_lock" ]; }; then
+		log "WARN: SmartDNS switch lock path is not a regular file"
+		return 3
+	fi
 	if ! command -v flock >/dev/null 2>&1 || ! true 2>/dev/null >>"$_lock"; then
 		log "WARN: cannot open SmartDNS switch lock"
 		return 3
@@ -2625,7 +2629,8 @@ _cleanup_dns_fallback_rules() {
 			# deterministic.
 			# `:` is a POSIX special builtin: a redirect error there kills the
 			# shell before `||` runs, so the probe uses a regular command.
-			true >>"$NFT_LOCK_FILE" 2>/dev/null || exit 70
+			if [ -L "$NFT_LOCK_FILE" ] || { [ -e "$NFT_LOCK_FILE" ] && [ ! -f "$NFT_LOCK_FILE" ]; }; then exit 70; fi
+			true 2>/dev/null >>"$NFT_LOCK_FILE" || exit 70
 			exec 7>>"$NFT_LOCK_FILE" || exit 70
 			flock -n 7 || exit 75
 			_dns_fallback_body "$gw"
@@ -4755,6 +4760,10 @@ _ensure_surflare_control_ks() {
 _dns_policy_locked() (
 	[ ! -e /proc/self/fd/8 ] || return 70
 	command -v flock >/dev/null 2>&1 || return 70
+	if [ -L "$NFT_LOCK_FILE" ] || { [ -e "$NFT_LOCK_FILE" ] && [ ! -f "$NFT_LOCK_FILE" ]; }; then
+		log 'ERROR: DNS policy lock path is not a regular file'
+		return 70
+	fi
 	if ! true 2>/dev/null >>"$NFT_LOCK_FILE"; then
 		log 'ERROR: cannot open DNS policy lock'
 		return 70
@@ -5179,6 +5188,11 @@ _killswitch_needs_install() {
 # release has to stay in the shell that owns the killswitch install.
 _release_boot_guard() {
 	[ -e /proc/self/fd/8 ] && return 70
+	# Refuse special files and probe with a regular builtin: on ash, a failed
+	# redirect on exec (a special builtin) ends this shell instead of returning.
+	[ ! -e "$NFT_LOCK_FILE" ] || [ -f "$NFT_LOCK_FILE" ] || return 70
+	[ ! -L "$NFT_LOCK_FILE" ] || return 70
+	true 2>/dev/null >>"$NFT_LOCK_FILE" || return 70
 	exec 8>>"$NFT_LOCK_FILE" || return 70
 	_boot_release_locked
 	_rc=$?
@@ -5891,10 +5905,36 @@ EOF
 # listener to the explicit on --repair path. A failed -- or impossible -- restore
 # raises a page. Runs both after a rebuild and on the healthy tick.
 _zoro_mode_loss_alert() {
+	local _zreq
+	_zoro_why=""
 	local _stamp_dir="${ZORO_ALERT_STAMP_DIR:-/run/surflare}" _stamp _stamp_lock _loss_msg
+	# Nested helper (tab-indented brace) stays inside this function for suites
+	# that extract it by its opening and closing unindented braces.
+	_zreq_of_state() {
+		# shellcheck disable=SC3043  # bash/ash local
+		local _zr
+		if [ -L "$ZORO_STATE_FILE" ] || { [ -e "$ZORO_STATE_FILE" ] && [ ! -f "$ZORO_STATE_FILE" ]; }; then
+			printf 'unknown\n'
+		elif [ ! -e "$ZORO_STATE_FILE" ]; then
+			printf 'off\n'
+		elif [ -s "$ZORO_STATE_FILE" ] && [ -r "$ZORO_STATE_FILE" ]; then
+			_zr=$({ tr -d ' \r\n' <"$ZORO_STATE_FILE"; } 2>/dev/null)
+			case "$_zr" in
+			on) printf 'on\n' ;;
+			off) printf 'off\n' ;;
+			*) printf 'unknown\n' ;;
+			esac
+		else
+			printf 'unknown\n'
+		fi
+	}
 	while [ "$_stamp_dir" != "/" ] && [ "${_stamp_dir%/}" != "$_stamp_dir" ]; do _stamp_dir="${_stamp_dir%/}"; done
 	[ -n "$_stamp_dir" ] || _stamp_dir="/"
-	if [ ! -s "$ZORO_STATE_FILE" ] || [ "$(tr -d ' \r' < "$ZORO_STATE_FILE")" != on ]; then
+	_zreq=$(_zreq_of_state)
+	if [ "$_zreq" != on ]; then
+		# An unreadable or symlinked record is not evidence that the operator
+		# turned the switch off: keep any open fault episode instead of closing it.
+		[ "$_zreq" = off ] || return 0
 		[ -L "$_stamp_dir" ] || [ -L "$_stamp_dir/zoro_mode_restore.stamp" ] || rm -f "$_stamp_dir/zoro_mode_restore.stamp" 2>/dev/null || true
 		declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_mode"
 		return 0
@@ -5944,18 +5984,24 @@ _zoro_mode_loss_alert() {
 				&& _zoro_rage=$((_zoro_rnow - $(stat -c %Y "$_zoro_rstamp" 2>/dev/null || echo 0)))
 			[ "$_zoro_rage" -lt 0 ] && _zoro_rage=86400
 		fi
+		# Re-check the record before writing a throttle stamp: on unknown leave
+		# any previous stamp untouched so healing does not wait out 300 s.
+		_zreq=$(_zreq_of_state)
+		if [ "$_zreq" != on ]; then
+			[ "$_zreq" = off ] || return 0
+			[ -L "$_stamp_dir" ] || [ -L "$_zoro_rstamp" ] || rm -f "$_zoro_rstamp" 2>/dev/null || true
+			declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_mode"
+			log "Zoro switch turned off before restoring; honoring it"
+			return 0
+		fi
 		if [ "$_zoro_rage" -lt 300 ]; then
 			log "Zoro restore suppressed (${_zoro_rage}s < 300s)"
+			# A `failed` stamp also falls through to retry a failed alert delivery
+			# (once delivery succeeds, zoro_mode_lost.stamp suppresses repeats).
 			[ "$(cat "$_zoro_rstamp" 2>/dev/null)" = "failed" ] || return 0
 		elif [ -L "$_stamp_dir" ] || [ -L "$_zoro_rstamp" ] || ! printf 'failed\n' > "$_zoro_rstamp" 2>/dev/null; then
 			log "WARN: cannot write $_zoro_rstamp; skipping auto-restore this cycle"
 		else
-			[ "$(tr -d ' \r' < "$ZORO_STATE_FILE" 2>/dev/null)" = on ] || {
-				[ -L "$_stamp_dir" ] || [ -L "$_zoro_rstamp" ] || rm -f "$_zoro_rstamp" 2>/dev/null || true
-				declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_mode"
-				log "Zoro switch turned off while restoring; honoring it"
-				return 0
-			}
 			log "WARN: Zoro switch incomplete (missing: $_zoro_missing); restoring via zoro-exit ensure"
 			_zoro_rc=0
 			_zoro_out=$(timeout -k 1 "${ZORO_RESTORE_TIMEOUT:-25}" "$_zoro_bin" ensure \
@@ -5997,7 +6043,10 @@ _zoro_mode_loss_alert() {
 				case "$_zoro_health:$_zoro_why" in
 				deferred:xray)
 					_zoro_rc=0
-					_zoro_recovery=$(timeout -k 1 25 "$_zoro_bin" on --repair \
+					# The TERM handler unwinds nft/route/request without restarting
+					# SmartDNS, so it takes seconds; 165 s is backstop headroom
+					# against a wedged nft or init script, not a DNS budget.
+					_zoro_recovery=$(timeout -k 165 25 "$_zoro_bin" on --repair \
 						2>/dev/null 9>&- 200>&-) || _zoro_rc=$?
 					_zoro_health=$(printf '%s\n' "$_zoro_recovery" | sed -n 's/^health=//p' | head -1)
 					_zoro_why=$(printf '%s\n' "$_zoro_recovery" | sed -n 's/^reason=//p' | head -1)
@@ -6027,8 +6076,22 @@ _zoro_mode_loss_alert() {
 							return 0
 						fi
 					fi
-					_zoro_why=xray
+					if [ "$_zoro_rc" -eq 4 ] && [ -z "$_zoro_health" ]; then
+						# on --repair exits 4 with no verdict line on policy-lock contention.
+						_zoro_why=lock
+					elif [ "$_zoro_health" = deferred ] && [ "$_zoro_why" = uplink ]; then
+						# on --repair could not reach the uplink and cleaned itself
+						# up: classify as an uplink deferral (removes the stamp on
+						# the <20 path) so the next cycle retries as soon as the VPS
+						# heals, instead of paging "rebuilt" on attempt 1 and
+						# freezing recovery for 300 s.
+						_zoro_why=uplink
+						_zoro_rc=4
+					else
+						_zoro_why=xray
+					fi
 					;;
+				deferred:uplink) _zoro_why=uplink ;;
 				deferred:no-table) log "Zoro restore deferred: table rebuild in progress" ;;
 				busy:*) _zoro_why=lock ;;
 				*) _zoro_why=invalid-verdict ;;
@@ -6045,6 +6108,12 @@ _zoro_mode_loss_alert() {
 					log "Zoro restore deferred: $_zoro_why"
 					rm -f "$_zoro_rstamp" 2>/dev/null || true
 					return 0
+				fi
+						if [ "$_zoro_why" = uplink ] && [ "${_zoro_rc:-0}" -eq 4 ]; then
+					# Uplink deferrals keep retrying ensure next cycle rather than
+					# leaving a failed stamp that skips ensure for 300 s. Repeat
+					# pages are throttled by zoro_mode_lost.stamp, not this stamp.
+					[ -L "$_stamp_dir" ] || [ -L "$_zoro_rstamp" ] || rm -f "$_zoro_rstamp" 2>/dev/null || true
 				fi
 				log "WARN: Zoro restore stuck: cause=$_zoro_why attempts=$_zoro_busy"
 			fi
@@ -6066,6 +6135,15 @@ _zoro_mode_loss_alert() {
 		_loss_msg='LAN tproxy was rebuilt and the watchdog could not restore the Zoro switch (zoro-exit missing, failed, or timed out).\nSESSION_MODE=retired: non-CN LAN TCP is fail-closed via the surflare-retired reject anchor (no Surflare fallback). Investigate with zoro-exit check, then re-apply: zoro-exit on'
 	else
 		_loss_msg='LAN tproxy was rebuilt and the watchdog could not restore the Zoro switch (zoro-exit missing, failed, or timed out).\nData has fallen back to Surflare :10800. Investigate with zoro-exit check, then re-apply: zoro-exit on'
+	fi
+	if [ "${_zoro_why:-}" = uplink ]; then
+		# An uplink deferral never arms a rule, so _zoro_uplink_alert (which
+		# requires the rule) cannot report it; this page is the only signal.
+		if [ "${SESSION_MODE:-surflare}" = "retired" ]; then
+			_loss_msg='The Zoro SOCKS uplink keeps failing its probe and no Zoro forwarding is armed.\nSESSION_MODE=retired: non-CN LAN TCP is fail-closed via the surflare-retired reject anchor (no Surflare fallback). Check the Zoro VPS/plan, then re-apply: zoro-exit on'
+		else
+			_loss_msg='The Zoro SOCKS uplink keeps failing its probe and no Zoro forwarding is armed.\nLAN traffic is using Surflare :10800. Check the Zoro VPS/plan, then re-apply: zoro-exit on'
+		fi
 	fi
 	(
 		umask 0077
@@ -6111,8 +6189,11 @@ _zoro_mode_loss_alert() {
 # dead SOCKS uplink is a different fault from a missing rule. Report it.
 # Do not invoke the manual switch. Returning to Surflare stays an operator action.
 _zoro_uplink_alert() {
-	if [ ! -s "$ZORO_STATE_FILE" ] || [ "$(tr -d ' \r' < "$ZORO_STATE_FILE")" != on ]; then
-		declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_uplink"
+	# Only an explicit off resolves the episode; unknown keeps it open. Space, CR
+	# and LF are stripped like requested_state in zoro-exit.
+	if [ -L "$ZORO_STATE_FILE" ] || [ ! -f "$ZORO_STATE_FILE" ] || [ ! -s "$ZORO_STATE_FILE" ] || [ "$(tr -d ' \r\n' 2>/dev/null <"$ZORO_STATE_FILE")" != on ]; then
+		[ ! -L "$ZORO_STATE_FILE" ] && [ -f "$ZORO_STATE_FILE" ] && [ "$(tr -d ' \r\n' 2>/dev/null <"$ZORO_STATE_FILE")" = off ] &&
+			declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_uplink"
 		return 0
 	fi
 	local _zoro_chain _expect
@@ -8728,7 +8809,7 @@ _capture_first_fault() {
 	_norm_uint _t101 "$_t101" 0
 
 	local _zoro_req="absent"
-	if [ -s "${ZORO_STATE_FILE:-/etc/zoro-exit.requested}" ]; then
+	if [ -s "${ZORO_STATE_FILE:-/etc/zoro-exit.requested}" ] && [ -f "${ZORO_STATE_FILE:-/etc/zoro-exit.requested}" ] && [ ! -L "${ZORO_STATE_FILE:-/etc/zoro-exit.requested}" ]; then
 		_zoro_req=$(tr -d ' \r\n' <"${ZORO_STATE_FILE:-/etc/zoro-exit.requested}" 2>/dev/null || echo "absent")
 		[ -n "$_zoro_req" ] || _zoro_req="empty"
 	fi

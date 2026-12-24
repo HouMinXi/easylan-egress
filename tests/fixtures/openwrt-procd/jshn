@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+# Minimal faithful clone of libubox jshn's `-w` dump path, enough to render
+# the exported variable graph built by real procd.sh / jshn.sh.
+import os
+import sys
+
+args = sys.argv[1:]
+prefix = ""
+while args:
+    a = args.pop(0)
+    if a == "-p":
+        prefix = args.pop(0)
+    elif a == "-w":
+        pass
+    elif a in ("-n", "-i"):
+        pass
+    else:
+        pass
+
+env = os.environ
+
+
+def get_keys(p):
+    return env.get(f"{prefix}K_{p}")
+
+
+def get_var(p, name):
+    var = env.get(f"{prefix}{p}_{name}")
+    typ = env.get(f"{prefix}T_{p}_{name}")
+    real = env.get(f"{prefix}N_{p}_{name}")
+    if real is not None:
+        name = real
+    return name, var, typ
+
+
+def add_objects(p, is_array):
+    keys = get_keys(p)
+    if keys is None:
+        return []
+    items = []
+    for key in keys.split(" "):
+        if key == "":
+            continue
+        name, var, typ = get_var(p, key)
+        if var is None or typ is None:
+            continue
+        if typ == "array":
+            value = add_objects(var, True)
+        elif typ == "object":
+            value = add_objects(var, False)
+        elif typ == "string":
+            value = var
+        elif typ == "int":
+            value = int(var)
+        elif typ == "double":
+            value = float(var)
+        elif typ == "boolean":
+            value = bool(int(var))
+        elif typ == "null":
+            value = None
+        else:
+            continue
+        items.append((name, value) if not is_array else value)
+    if is_array:
+        return items
+    return dict(items)
+
+
+import json
+
+print(json.dumps(add_objects("J_V", False), indent=2))

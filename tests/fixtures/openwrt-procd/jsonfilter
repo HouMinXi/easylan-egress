@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+# Stand-in for OpenWrt jsonfilter that records the invocation and evaluates the
+# expression against stdin. The tree's own procd.sh resolves an instance's
+# running flag through this tool, so a stub that answered "true" unconditionally
+# would make every service-state assertion vacuous.
+import json
+import os
+import sys
+
+with open(os.environ["JSONFILTER_LOG"], "a") as stream:
+    stream.write("jsonfilter " + " ".join(sys.argv[1:]) + "\n")
+
+expression = ""
+limit = None
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] in ("-e", "--expr"):
+        i += 1
+        if i < len(args):
+            expression = args[i]
+    elif args[i] in ("-l", "--limit"):
+        i += 1
+        if i < len(args):
+            limit = args[i]
+    i += 1
+
+
+def segments(expr):
+    # Tokenise the subset procd.sh uses: @.name.instances['instance1'].running
+    rest = expr[1:] if expr.startswith("@") else expr
+    out = []
+    while rest:
+        if rest[0] == ".":
+            rest = rest[1:]
+            cut = min([i for i in (rest.find("."), rest.find("[")) if i >= 0], default=None)
+            if cut is None:
+                cut = len(rest)
+            name, rest = rest[:cut], rest[cut:]
+            if name:
+                out.append(name)
+        elif rest[0] == "[":
+            end = rest.find("]")
+            if end < 0:
+                return out
+            key = rest[1:end].strip()
+            if len(key) >= 2 and key[0] == key[-1] and key[0] in "'\"":
+                key = key[1:-1]
+            out.append(key)
+            rest = rest[end + 1 :]
+        else:
+            break
+    return out
+
+
+raw = sys.stdin.read()
+try:
+    doc = json.loads(raw) if raw.strip() else None
+except ValueError:
+    doc = None
+
+value = doc
+for key in segments(expression):
+    if isinstance(value, dict) and key in value:
+        value = value[key]
+    elif isinstance(value, list) and key.isdigit() and int(key) < len(value):
+        value = value[int(key)]
+    else:
+        value = None
+        break
+
+if value is None:
+    sys.exit(1)
+if isinstance(value, bool):
+    print("true" if value else "false")
+elif isinstance(value, (int, float)):
+    print(value)
+elif isinstance(value, str):
+    print(json.dumps(value) if "-r" not in args else value)
+else:
+    print(json.dumps(value))
+if limit == "0":
+    sys.exit(0)

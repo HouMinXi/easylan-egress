@@ -8,15 +8,21 @@ cd "$(dirname "$0")/.." || exit 1
 CHECK=${CHECK:-scripts/surflare_drift_check.sh}
 pass=0
 fail=0
-ok() { echo "PASS: $*"; pass=$((pass + 1)); }
-bad() { echo "FAIL: $*"; fail=$((fail + 1)); }
+ok() {
+	echo "PASS: $*"
+	pass=$((pass + 1))
+}
+bad() {
+	echo "FAIL: $*"
+	fail=$((fail + 1))
+}
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin"
 
 # A remote that answers whatever the case file says.
-cat > "$TMP/bin/ssh" <<'EOS'
+cat >"$TMP/bin/ssh" <<'EOS'
 #!/bin/bash
 cat "$FAKE_REMOTE"
 EOS
@@ -24,7 +30,7 @@ chmod +x "$TMP/bin/ssh"
 
 # The same remote, but reporting the way a real md5sum does when one path is
 # absent: it prints the rest and exits 1.
-cat > "$TMP/bin/ssh_partial" <<'EOS'
+cat >"$TMP/bin/ssh_partial" <<'EOS'
 #!/bin/bash
 cat "$FAKE_REMOTE"
 exit 1
@@ -34,21 +40,21 @@ chmod +x "$TMP/bin/ssh_partial"
 # What the box would print if it matched this tree exactly -- derived from the
 # list the tool itself reads.  A hand-written mirror here went stale the moment
 # a file was added to the list, and it made the test lie about a correct tool.
-: > "$TMP/match.txt"
+: >"$TMP/match.txt"
 while IFS= read -r line; do
-	case "$line" in ''|'#'*) continue ;; esac
+	case "$line" in '' | '#'*) continue ;; esac
 	local_path=${line%%:*}
 	rest=${line#*:}
 	remote_path=${rest%%:*}
 	local_path=${local_path//@MODE@/rule}
 	[ -f "$local_path" ] || continue
-	printf '%s  %s\n' "$(md5sum "$local_path" | cut -d' ' -f1)" "$remote_path" >> "$TMP/match.txt"
-done < scripts/installed-files.list
+	printf '%s  %s\n' "$(md5sum "$local_path" | cut -d' ' -f1)" "$remote_path" >>"$TMP/match.txt"
+done <scripts/installed-files.list
 
 drive() { # $1 = remote file, $2 = optional ssh that fails
 	# MODE is explicit: the checksums above are built from router/rule/, and
 	# relying on the SUT default would make a changed default look like drift.
-	PATH="$TMP/bin:$PATH" FAKE_REMOTE="$1" SSH_CMD="${2:-ssh}" MODE=rule bash "$CHECK" > "$TMP/out" 2>&1
+	PATH="$TMP/bin:$PATH" FAKE_REMOTE="$1" SSH_CMD="${2:-ssh}" MODE=rule bash "$CHECK" >"$TMP/out" 2>&1
 	echo $?
 }
 
@@ -61,7 +67,7 @@ fi
 
 # One file four months behind: exactly what was found on the router.
 sed 's|^[0-9a-f]*  /usr/local/sbin/surflare-update.sh|00000000000000000000000000000000  /usr/local/sbin/surflare-update.sh|' \
-	"$TMP/match.txt" > "$TMP/drift.txt"
+	"$TMP/match.txt" >"$TMP/drift.txt"
 rc=$(drive "$TMP/drift.txt")
 if [ "$rc" -eq 1 ] && grep -q 'DRIFT' "$TMP/out" && grep -q 'surflare-update.sh' "$TMP/out"; then
 	ok "a stale updater is reported as drift"
@@ -70,7 +76,7 @@ else
 fi
 
 # A file the box does not have at all.
-grep -v '/etc/surflare-lan-tproxy.nft' "$TMP/match.txt" > "$TMP/missing.txt"
+grep -v '/etc/surflare-lan-tproxy.nft' "$TMP/match.txt" >"$TMP/missing.txt"
 rc=$(drive "$TMP/missing.txt")
 if [ "$rc" -eq 1 ] && grep -q 'MISSING-ON-BOX' "$TMP/out"; then
 	ok "a file that is not installed is reported as missing"
@@ -89,7 +95,7 @@ else
 fi
 
 # A remote that cannot answer must not look like a clean box.
-printf '#!/bin/bash\nexit 255\n' > "$TMP/bin/ssh_fail"
+printf '#!/bin/bash\nexit 255\n' >"$TMP/bin/ssh_fail"
 chmod +x "$TMP/bin/ssh_fail"
 rc=$(drive "$TMP/match.txt" "$TMP/bin/ssh_fail")
 if [ "$rc" -eq 2 ]; then
@@ -108,5 +114,22 @@ for opt in --mode --remote; do
 	fi
 done
 
+# Invalid --mode (including sed-delimiter characters) must fail with exit 2.
+CHECK_ABS=$(cd "$(dirname "$CHECK")" && pwd)/$(basename "$CHECK")
+printf '#!/bin/bash\necho called >> "$TMP/drift_ssh_calls"\ncat "$FAKE_REMOTE"\n' >"$TMP/bin/ssh_spy"
+chmod +x "$TMP/bin/ssh_spy"
+: >"$TMP/drift_ssh_calls"
+out=$(PATH="$TMP/bin:$PATH" FAKE_REMOTE="$TMP/match.txt" SSH_CMD="$TMP/bin/ssh_spy" bash "$CHECK_ABS" --mode "rule|p;e touch $TMP/sed_e_ran;#" 2>&1)
+rc=$?
+out2=$(PATH="$TMP/bin:$PATH" FAKE_REMOTE="$TMP/match.txt" SSH_CMD="$TMP/bin/ssh_spy" bash "$CHECK_ABS" --mode bogus 2>&1)
+rc2=$?
+if [ "$rc" -eq 2 ] && [ "$rc2" -eq 2 ] && [ ! -e "$TMP/sed_e_ran" ] &&
+	! printf '%s' "$out" | grep -q '^ABSENT' && [ ! -s "$TMP/drift_ssh_calls" ] &&
+	printf '%s' "$out2" | grep -q -- '--mode must be rule or global'; then
+	ok "a non rule|global --mode is refused before sed runs any e command or SSH call"
+else
+	bad "drift check accepted hostile --mode [rc=$rc rc2=$rc2 marker=$([ -e "$TMP/sed_e_ran" ] && echo created || echo absent)]"
+fi
+
 echo "RESULT: $pass passed, $fail failed"
-[ "$fail" -eq 0 ]
+[ "$fail" -eq 0 ] && [ "$pass" -eq 8 ]

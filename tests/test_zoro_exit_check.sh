@@ -8,6 +8,7 @@ SCRIPT=${ZORO_TEST_SCRIPT:-"$ROOT/router/zoro-exit"}
 	exit 1
 }
 TMP=$(mktemp -d) || exit 1
+export TMP
 _holder_pid=''
 _killed=''
 _cleanup_failed=''
@@ -42,10 +43,12 @@ mkdir -p "$BIN" "$IPDIR"
 MUT="$TMP/mutations.log"
 CURL_LOG="$TMP/curl.log"
 DNS_LOG="$TMP/dns.log"
+DNS_CONTROL_LOG="$TMP/dns-control.log"
 SERVICE_LOG="$TMP/service.log"
 : >"$MUT"
 : >"$CURL_LOG"
 : >"$DNS_LOG"
+: >"$DNS_CONTROL_LOG"
 : >"$SERVICE_LOG"
 
 cat >"$BIN/logger" <<'EOF'
@@ -178,6 +181,12 @@ case "$1 $2" in
 		printf '%s # handle %s\n' "$line" "$_next" >> "$_file.new"
 	fi
 	mv "$_file.new" "$_file"
+	[ "${FAKE_NFT_INSERT_INTERRUPT:-0}" = 1 ] && kill -TERM "$PPID"
+	if [ "${FAKE_DNS_INSERT_INTERRUPT:-0}" = 1 ] && [ "$4" != sw_lan_tproxy ] &&
+		[ ! -e "${FAKE_TERM_FLAG:?}" ]; then
+		: > "$FAKE_TERM_FLAG"
+		kill -TERM "$PPID"
+	fi
 	exit 0
 	;;
 "delete rule")
@@ -186,6 +195,10 @@ case "$1 $2" in
 	fi
 	[ "${FAKE_DELETE_FAIL:-0}" = 0 ] || exit 1
 	printf 'nft %s\n' "$*" >> "${FAKE_MUTATION_LOG:?}"
+	if [ "${FAKE_TERM_ON_DELETE:-0}" = 1 ] && [ ! -e "${FAKE_TERM_FLAG2:?}" ]; then
+		: > "$FAKE_TERM_FLAG2"
+		kill -TERM "$PPID"
+	fi
 	_file=$(chain_file "$4" "$5") || exit 1
 	handle=""
 	shift 5
@@ -268,11 +281,39 @@ cat > /dev/null
 exit "${FAKE_DNS_RC:-0}"
 EOF
 
+cat >"$BIN/dns-control" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "${FAKE_DNS_CONTROL_LOG:?}"
+	case "${1:-}" in
+	inspect)
+		printf '%s\n' "${FAKE_DNS_KIND:-unmanaged}"
+		exit 0
+		;;
+	switch|ensure)
+		exit "${FAKE_DNS_CONTROL_RC:-0}"
+		;;
+	*)
+		exit 3
+		;;
+	esac
+EOF
+
 cat >"$BIN/service" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "${FAKE_SERVICE_LOG:?}"
-[ "$1" = start ] && : > "${FAKE_LISTEN_FLAG:?}"
-if [ "$1" = stop ]; then
+if [ "$1" = start ]; then
+	[ "${FAKE_SERVICE_START_RC:-0}" = 0 ] || exit "$FAKE_SERVICE_START_RC"
+	if [ ! -r "${ZORO_STATE_FILE:?}" ] || [ "$(tr -d ' \r\n' <"$ZORO_STATE_FILE")" != on ]; then
+		exit 1
+	fi
+	: >"${FAKE_LISTEN_FLAG:?}"
+	[ "${FAKE_SERVICE_START_INTERRUPT:-0}" = 1 ] && kill -TERM "$PPID"
+fi
+if [ "${1:-}" = "stop" ]; then
+	[ "${2:-}" = instance1 ] || {
+		printf 'name-only-stop\n' >>"${FAKE_SERVICE_LOG:?}"
+		exit 2
+	}
 	[ "${FAKE_SERVICE_STOP_RC:-0}" = 0 ] || exit "$FAKE_SERVICE_STOP_RC"
 	rm -f "${FAKE_LISTEN_FLAG:?}"
 fi
@@ -284,10 +325,10 @@ chmod 755 "$BIN"/*
 export ZORO_TEST_MODE=1
 export ZORO_NFT="$BIN/nft" ZORO_IP="$BIN/ip" ZORO_SS="$BIN/ss"
 export ZORO_CURL="$BIN/curl" ZORO_LOGGER="$BIN/logger"
-export ZORO_SERVICE="$BIN/service" ZORO_DNSPY="$BIN/dnspy" ZORO_PROBE_URL="https://probe.invalid/generate_204" ZORO_STATE_FILE="$TMP/requested" ZORO_CONFIG="$TMP/xray.json" ZORO_LOCK_FILE="$TMP/lock" ZORO_MODE_CONF="$TMP/mode.conf"
+export ZORO_SERVICE="$BIN/service" ZORO_DNS_CONTROL="$BIN/dns-control" ZORO_DNSPY="$BIN/dnspy" ZORO_PROBE_URL="https://probe.invalid/generate_204" ZORO_STATE_FILE="$TMP/requested" ZORO_CONFIG="$TMP/xray.json" ZORO_LOCK_FILE="$TMP/lock" ZORO_MODE_CONF="$TMP/mode.conf"
 export FAKE_NFT_STATE="$STATE" FAKE_IPDIR="$IPDIR" FAKE_LISTEN_FLAG="$TMP/listening"
 export FAKE_SF_PRE_STATE="$TMP/sf_pre.state" FAKE_SF_OUT_STATE="$TMP/sf_out.state" FAKE_KS_OUT_STATE="$TMP/ks_out.state"
-export FAKE_MUTATION_LOG="$MUT" FAKE_CURL_LOG="$CURL_LOG" FAKE_DNS_LOG="$DNS_LOG" FAKE_SERVICE_LOG="$SERVICE_LOG"
+export FAKE_MUTATION_LOG="$MUT" FAKE_CURL_LOG="$CURL_LOG" FAKE_DNS_LOG="$DNS_LOG" FAKE_DNS_CONTROL_LOG="$DNS_CONTROL_LOG" FAKE_SERVICE_LOG="$SERVICE_LOG"
 export FAKE_INSERT_LOG="$TMP/insert.log"
 
 hold_lock() { # background: hold the lock until killed
@@ -402,6 +443,7 @@ reset_state() {
 	: >"$MUT"
 	: >"$CURL_LOG"
 	: >"$DNS_LOG"
+	: >"$DNS_CONTROL_LOG"
 	: >"$SERVICE_LOG"
 	: >"$FAKE_INSERT_LOG"
 }
@@ -687,7 +729,7 @@ add_zoro
 : >"$IPDIR/route"
 out=$(FAKE_NFT_TABLE_RC=1 run off --force 2>&1)
 rc=$?
-[ "$rc" -ne 0 ] && [ -f "$IPDIR/route" ] && ! grep -q '^stop$' "$SERVICE_LOG"
+[ "$rc" -ne 0 ] && [ -f "$IPDIR/route" ] && ! grep -q '^stop instance1$' "$SERVICE_LOG"
 if [ $? -eq 0 ]; then ok 'off refuses while nft is unreadable'; else bad 'off refuses while nft is unreadable'; fi
 
 reset_state
@@ -781,6 +823,179 @@ grep -q '^start$' "$SERVICE_LOG" && grep -q 'comment "zoro-exit"' "$STATE" && [ 
 if [ $? -eq 0 ]; then ok 'on starts the xray service when needed'; else bad 'on starts the xray service when needed'; fi
 
 reset_state
+printf 'off\n' >"$TMP/requested"
+out=$(FAKE_LISTEN=none run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = off ]; then
+	ok 'on restores the previous request when the listener fails'
+else
+	bad 'on lost the previous request after a listener failure'
+fi
+if [ "$rc" -ne 0 ] && grep -q '^stop instance1$' "$SERVICE_LOG"; then
+	ok 'a failed cold-start on stops only its newly started listener'
+else
+	bad 'a failed cold-start on left its new listener running'
+fi
+
+reset_state
+printf 'off\n' >"$TMP/requested"
+out=$(FAKE_LISTEN=public FAKE_HTTP=503 FAKE_CURL_RC=0 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && ! grep -q '^stop instance1$' "$SERVICE_LOG"; then
+	ok 'a failed on never stops a listener that predated it'
+else
+	bad 'a failed on stopped an existing listener'
+fi
+
+reset_state
+printf 'off\n' >"$TMP/requested"
+rm -f "$FAKE_LISTEN_FLAG"
+out=$(FAKE_LISTEN=auto FAKE_HTTP=503 FAKE_CURL_RC=0 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^stop instance1$' "$SERVICE_LOG" && [ ! -e "$FAKE_LISTEN_FLAG" ]; then
+	ok 'a failed uplink probe removes the listener it started'
+else
+	bad 'a failed uplink probe left a listener without forwarding'
+	printf 'probe_rollback rc=%s out=%s services=%s requested=%s\n' "$rc" "$out" "$(cat "$SERVICE_LOG")" "$(cat "$TMP/requested")"
+fi
+
+# A pre-existing forwarding rule must retain its listener owner when DNS
+# activation fails after this invocation has restored the listener.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+out=$(FAKE_LISTEN=auto FAKE_DNS_KIND=managed FAKE_DNS_CONTROL_RC=1 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] &&
+	grep -q '^start$' "$SERVICE_LOG" &&
+	! grep -q '^stop instance1$' "$SERVICE_LOG" &&
+	[ -f "$STATE" ] && grep -q 'comment "zoro-exit"' "$STATE" &&
+	[ -f "$IPDIR/route" ] && [ -e "$FAKE_LISTEN_FLAG" ] &&
+	[ "$(cat "$TMP/requested")" = on ]; then
+	ok 'a failed DNS activation retains the listener and request for the healthy pre-existing forwarding rule'
+else
+	bad 'a failed DNS activation did not retain its existing forwarding owner'
+	printf 'dns_rollback rc=%s out=%s services=%s requested=%s\n' "$rc" "$out" "$(cat "$SERVICE_LOG")" "$(cat "$TMP/requested")"
+fi
+
+# A lock path the CLI cannot open must be refused by name, not opened: a FIFO
+# would block every command that takes the switch lock.
+reset_state
+printf 'on\n' >"$TMP/requested"
+rm -f "$TMP/lockfifo"
+mkfifo "$TMP/lockfifo"
+out=$(ZORO_LOCK_FILE="$TMP/lockfifo" timeout -k 2 10 "$SCRIPT" off --force 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && printf '%s\n' "$out" | grep -q 'not a regular file'; then
+	ok 'a non-regular lock file is refused by name instead of opened'
+else
+	bad "a non-regular lock file was opened or the refusal said something else [rc=$rc out=$out]"
+fi
+rm -f "$TMP/lockfifo"
+
+# A rule must not outlive the listener it points at: keeping it answers the
+# watchdog's fallback claim with a black hole.
+reset_state
+add_zoro
+# Seed the policy route too: keep must decline on xray_up alone, not because
+# route_ok happens to be false as well.
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+rm -f "$FAKE_LISTEN_FLAG"
+out=$(FAKE_LISTEN=auto FAKE_SERVICE_START_RC=1 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && ! grep -q zoro-exit "$STATE" && [ ! -e "$IPDIR/route" ]; then
+	ok 'a rule is not kept when the listener it points at is gone'
+else
+	bad "a rule outlived its dead listener [rc=$rc rule=$(grep -c zoro-exit "$STATE") route=$([ -e "$IPDIR/route" ] && echo yes || echo no)]"
+fi
+
+# A signal during `on` must not leave the request on disk as `on`: the watchdog
+# would otherwise complete a switch the operator cancelled.
+reset_state
+printf 'off\n' >"$TMP/requested"
+rm -f "$FAKE_LISTEN_FLAG"
+out=$(FAKE_LISTEN=auto FAKE_SERVICE_START_INTERRUPT=1 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = off ] && [ ! -e "$FAKE_LISTEN_FLAG" ]; then
+	ok 'an interrupted on restores the previous request and stops the listener it started'
+else
+	bad 'an interrupted on left the request on or its listener running'
+	printf 'on_interrupt rc=%s requested=%s listening=%s\n' "$rc" "$(cat "$TMP/requested")" "$([ -e "$FAKE_LISTEN_FLAG" ] && echo yes || echo no)"
+fi
+
+# An interrupt after the rules are installed must leave the box in the state the
+# explicit failure branches produce, not a stopped listener with an armed rule.
+reset_state
+printf 'off\n' >"$TMP/requested"
+rm -f "$FAKE_LISTEN_FLAG"
+out=$(FAKE_LISTEN=auto FAKE_NFT_INSERT_INTERRUPT=1 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] &&
+	[ "$(cat "$TMP/requested")" = off ] &&
+	! grep -q zoro-exit "$STATE" &&
+	[ ! -e "$IPDIR/rule" ] && [ ! -e "$IPDIR/route" ] &&
+	[ ! -e "$FAKE_LISTEN_FLAG" ]; then
+	ok 'an interrupted on unwinds the rule, the route and the listener it installed'
+else
+	bad 'an interrupted on left forwarding armed or the request changed'
+	printf 'on_interrupt_rules rc=%s requested=%s rule=%s route=%s listening=%s\n' \
+		"$rc" "$(cat "$TMP/requested")" "$(grep -c zoro-exit "$STATE")" \
+		"$([ -e "$IPDIR/route" ] && echo yes || echo no)" \
+		"$([ -e "$FAKE_LISTEN_FLAG" ] && echo yes || echo no)"
+fi
+
+# A pre-existing forwarding rule must keep its listener when the uplink probe
+# fails after this invocation restored the listener. Stopping it there leaves the
+# classifier and fwmark route armed against a closed port and drops the instance
+# out of procd, so respawn no longer covers it either.
+reset_state
+add_zoro
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+rm -f "$FAKE_LISTEN_FLAG"
+out=$(FAKE_LISTEN=auto FAKE_HTTP=503 FAKE_CURL_RC=0 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] &&
+	grep -q '^start$' "$SERVICE_LOG" &&
+	! grep -q '^stop instance1$' "$SERVICE_LOG" &&
+	[ -e "$FAKE_LISTEN_FLAG" ] &&
+	[ -f "$IPDIR/route" ] &&
+	[ -f "$STATE" ] && grep -q 'comment "zoro-exit"' "$STATE"; then
+	ok 'a failed uplink probe retains the listener for a pre-existing forwarding rule'
+else
+	bad 'a failed uplink probe stopped the listener under a pre-existing forwarding rule'
+	printf 'probe_keep rc=%s out=%s services=%s requested=%s\n' "$rc" "$out" "$(cat "$SERVICE_LOG")" "$(cat "$TMP/requested")"
+fi
+
+reset_state
+rm -f "$TMP/requested"
+ln -s "$TMP/no-request-target" "$TMP/requested"
+out=$(run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ -L "$TMP/requested" ] && [ ! -s "$MUT" ]; then
+	ok 'on refuses a dangling requested-state symlink without replacing it'
+else
+	bad 'on replaced or mutated through a dangling requested-state symlink'
+fi
+rm -f "$TMP/requested"
+
+reset_state
+printf 'yes please\n' >"$TMP/requested"
+out=$(FAKE_LISTEN=none run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = 'yes please' ]; then
+	ok 'on preserves an unknown previous request on rollback'
+else
+	bad 'on rewrote an unknown previous request'
+fi
+
+reset_state
 out=$(run on 2>&1)
 rc=$?
 grep -q 'comment "zoro-exit"' "$STATE" && [ -f "$IPDIR/rule" ] && [ -f "$IPDIR/route" ] && [ "$rc" -eq 0 ] && [ "$(cat "$TMP/requested" 2>/dev/null)" = on ] && grep -q 'position 38' "$FAKE_INSERT_LOG" && grep -q 'meta nfproto ipv4' "$FAKE_INSERT_LOG" && grep -q 'tproxy ip to :7895' "$FAKE_INSERT_LOG" && grep -q 'comment zoro-exit' "$FAKE_INSERT_LOG"
@@ -793,10 +1008,15 @@ if [ "$(grep -c 'comment "zoro-exit"' "$STATE")" -eq 1 ] && [ "$rc" -eq 0 ] && [
 	idem=0
 fi
 if [ "$idem" -eq 0 ]; then ok 'on is idempotent'; else bad 'on is idempotent'; fi
+if ! find "$TMP" -maxdepth 1 \( -name 'requested.tmp.[0-9]*' -o -name 'requested.rollback.[0-9]*' \) | grep -q .; then
+	ok 'on leaves no state temporary files'
+else
+	bad 'on left state temporary files'
+fi
 
 out=$(run off 2>&1)
 rc=$?
-! grep -q 'comment "zoro-exit"' "$STATE" && [ ! -f "$IPDIR/rule" ] && [ ! -f "$IPDIR/route" ] && [ "$rc" -eq 0 ] && grep -q '^stop$' "$SERVICE_LOG" && [ "$(cat "$TMP/requested" 2>/dev/null)" = off ]
+! grep -q 'comment "zoro-exit"' "$STATE" && [ ! -f "$IPDIR/rule" ] && [ ! -f "$IPDIR/route" ] && [ "$rc" -eq 0 ] && grep -q '^stop instance1$' "$SERVICE_LOG" && [ "$(cat "$TMP/requested" 2>/dev/null)" = off ]
 if [ $? -eq 0 ]; then ok 'off removes rule and route and stops xray'; else bad 'off removes rule and route and stops xray'; fi
 
 reset_state
@@ -832,13 +1052,13 @@ if [ "$rc" -eq 2 ]; then ok 'unknown subcommand is usage error'; else bad 'unkno
 reset_state
 FAKE_IPDIR="$TMP/nonexistent" run on >/dev/null 2>&1
 rc=$?
-[ "$rc" -ne 0 ] && ! grep -q 'comment "zoro-exit"' "$STATE"
+[ "$rc" -ne 0 ] && ! grep -q 'comment "zoro-exit"' "$STATE" && [ ! -e "$TMP/requested" ]
 if [ $? -eq 0 ]; then ok 'on fails closed when route cannot install'; else bad 'on fails closed when route cannot install'; fi
 
 reset_state
 out=$(FAKE_NFT_INSERT_FAIL_ON='dport 53' run on 2>&1)
 rc=$?
-[ "$rc" -ne 0 ] && ! grep -q 'comment "zoro-exit"' "$STATE" && [ ! -f "$IPDIR/route" ]
+[ "$rc" -ne 0 ] && ! grep -q 'comment "zoro-exit"' "$STATE" && [ ! -f "$IPDIR/route" ] && [ ! -e "$TMP/requested" ]
 if [ $? -eq 0 ]; then ok 'on rolls back when nft insert fails'; else bad 'on rolls back when nft insert fails'; fi
 
 reset_state
@@ -1379,6 +1599,14 @@ rc=$?
 	[ ! -s "$MUT" ] && [ ! -s "$SERVICE_LOG" ]
 if [ $? -eq 0 ]; then ok "ensure defers instead of arming rules at a dead port"; else bad "ensure armed rules with no listener [rc=$rc]"; fi
 
+reset_state
+printf 'on\n' >"$TMP/requested"
+out=$(FAKE_HTTP=000 FAKE_CURL_RC=28 run ensure)
+rc=$?
+[ "$rc" -eq 4 ] && has "$out" 'health=deferred' && has "$out" 'reason=uplink' &&
+	! grep -q 'comment "zoro-exit"' "$STATE" && [ ! -f "$IPDIR/route" ]
+if [ $? -eq 0 ]; then ok "ensure does not arm a boot listener with a dead uplink"; else bad "ensure armed a boot listener with a dead uplink [rc=$rc out=$out]"; fi
+
 # The three repair dimensions, each named in its own verdict.
 reset_state
 add_zoro
@@ -1390,6 +1618,18 @@ rc=$?
 [ "$rc" -eq 0 ] && has "$out" 'health=repaired' && has "$out" 'reason=missing' &&
 	run check | grep -q 'dns=ok'
 if [ $? -eq 0 ]; then ok "ensure repairs a missing DNS pair and says so"; else bad "ensure did not repair the DNS pair [rc=$rc out=$out]"; fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+: >"$CURL_LOG"
+out=$(FAKE_HTTP=000 FAKE_CURL_RC=28 run ensure)
+rc=$?
+[ "$rc" -eq 0 ] && has "$out" 'health=ok' && [ ! -s "$CURL_LOG" ]
+if [ $? -eq 0 ]; then ok "ensure keeps a healthy armed set without reprobing"; else bad "ensure reprobed a healthy armed set [rc=$rc out=$out]"; fi
 
 reset_state
 add_zoro
@@ -1603,7 +1843,7 @@ for part in rule local; do
 		rc=$?
 	fi
 	[ "$rc" -eq 1 ] && [ "$(cat "$TMP/requested")" = on ] &&
-		! grep -q '^stop$' "$SERVICE_LOG" &&
+		! grep -q '^stop instance1$' "$SERVICE_LOG" &&
 		ok "partial off preserves intent and listener for remaining $part" ||
 		bad "partial off was certified [$part rc=$rc]"
 done
@@ -2913,10 +3153,17 @@ fi
 cat >"$BIN/dns-control" <<'EOF'
 #!/bin/sh
 printf '%s:%s\n' "$1" "${2:-}" >>"${FAKE_DNS_CONTROL_LOG:?}"
+if [ "$1" = switch ]; then
+	printf 'request-at-switch:%s\n' "$(cat "$TMP/requested")" >>"${FAKE_DNS_CONTROL_LOG:?}"
+fi
 case "$1" in
-inspect) printf 'managed\n'; exit 0 ;;
+inspect) printf '%s\n' "${FAKE_DNS_KIND:-managed}"; exit 0 ;;
 ensure) exit "${FAKE_DNS_ENSURE_RC:-4}" ;;
 switch)
+	[ ! -e /proc/self/fd/9 ] || printf 'fd9-open:%s\n' "$1" >>"${FAKE_DNS_CONTROL_LOG:?}"
+	if [ "$2" = zoro ] && [ "${FAKE_DNS_SWITCH_INTERRUPT:-0}" = 1 ]; then
+		kill -TERM "$PPID"
+	fi
 	[ "$2" != zoro ] || exit "${FAKE_DNS_SWITCH_RC:-0}"
 	[ -n "$(grep zoro-exit "${FAKE_NFT_STATE:?}")" ] || exit 12
 	[ -e "${FAKE_LISTEN_FLAG:?}" ] || exit 13
@@ -2948,6 +3195,26 @@ if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = off ] &&
 	ok 'failed DNS activation preserves prior intent and listener, removing new routes'
 else
 	bad "on ignored failed DNS activation [rc=$rc out=$out]"
+fi
+
+reset_state
+printf 'off\n' >"$TMP/requested"
+printf 'SESSION_MODE="retired"\n' >"$TMP/mode.conf"
+printf 'iifname "br-lan" meta nfproto ipv4 meta l4proto 6 reject with tcp reset comment "surflare-retired" # handle 40\n' >"$STATE"
+printf 'iifname "br-lan" meta nfproto ipv4 meta l4proto tcp tproxy ip to :7895 meta mark set 0x00000002 ct mark set 0x00000200 accept comment "zoro-exit" # handle 37\n' >>"$STATE"
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(FAKE_DNS_SWITCH_RC=1 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = off ] &&
+	! grep -q 'comment "zoro-exit"' "$STATE" && [ ! -f "$IPDIR/route" ]; then
+	ok 'failed DNS after replacing a stale rule removes the new forwarding'
+else
+	bad 'failed DNS left replacement forwarding after the request was restored'
+	printf 'replace_debug rc=%s out=%s requested=%s state=%s route=%s\n' "$rc" "$out" "$(cat "$TMP/requested")" "$(cat "$STATE")" "$(test -f "$IPDIR/route" && echo present || echo absent)"
+	printf 'replace_insert_log=%s\n' "$(cat "$FAKE_INSERT_LOG")"
+	printf 'replace_mut_log=%s\n' "$(cat "$MUT")"
 fi
 
 reset_state
@@ -3028,7 +3295,8 @@ printf 'on\n' >"$TMP/requested"
 out=$(FAKE_DNS_OFF_INTERRUPT=1 run off 2>&1)
 rc=$?
 if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = on ] &&
-	[ -e "$FAKE_LISTEN_FLAG" ] && grep -q zoro-exit "$STATE"; then
+	[ -e "$FAKE_LISTEN_FLAG" ] && grep -q zoro-exit "$STATE" &&
+	grep -q '^switch:zoro$' "$FAKE_DNS_CONTROL_LOG"; then
 	ok 'interrupted DNS switch preserves old intent and listener'
 else
 	bad "interrupted off lost the active outlet [rc=$rc out=$out]"
@@ -3047,6 +3315,319 @@ else
 	bad "force bypassed managed state validation [rc=$rc out=$out]"
 fi
 reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+out=$(FAKE_DNS_SWITCH_RC=1 run off 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = on ] &&
+	grep -q zoro-exit "$STATE" && grep -q zoro-exit "$FAKE_SF_OUT_STATE" &&
+	grep -q zoro-exit "$FAKE_KS_OUT_STATE" && [ -f "$IPDIR/route" ] &&
+	grep -q '^switch:zoro$' "$FAKE_DNS_CONTROL_LOG"; then
+	ok 'failed off preserves the old intent and every forwarding rule'
+else
+	bad 'failed off lost the active forwarding state'
+	printf 'off_debug rc=%s out=%s requested=%s mut=%s\n' "$rc" "$out" "$(cat "$TMP/requested")" "$(cat "$MUT")"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+: >"$FAKE_LISTEN_FLAG"
+printf 'on\n' >"$TMP/requested"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(FAKE_LOCAL_DELETE_FAIL=1 FAKE_DNS_SWITCH_RC=0 run off 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = on ] &&
+	grep -q '^switch:zoro$' "$FAKE_DNS_CONTROL_LOG"; then
+	ok 'failed off restores the previous DNS mode with the request'
+else
+	bad 'failed off restored the request but left the wrong DNS mode'
+	printf 'dns_restore rc=%s out=%s log=%s\n' "$rc" "$out" "$(cat "$FAKE_DNS_CONTROL_LOG")"
+fi
+
+reset_state
+printf 'on\n' >"$TMP/requested"
+: >"$FAKE_DNS_CONTROL_LOG"
+mkdir -p "$TMP/state-dir"
+printf 'on\n' >"$TMP/state-dir/request"
+chmod 000 "$TMP/state-dir"
+out=$(ZORO_LOCK_FILE="$TMP/lock" ZORO_STATE_FILE="$TMP/state-dir/request" run off 2>&1)
+rc=$?
+chmod 700 "$TMP/state-dir"
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/state-dir/request")" = on ] && [ ! -s "$MUT" ]; then
+	ok 'off refuses a closed state directory before changing forwarding'
+else
+	bad 'off changed forwarding after the state write failed'
+fi
+
+reset_state
+printf 'on\n' >"$TMP/requested"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(run off 2>&1)
+rc=$?
+if grep -q '^request-at-switch:off$' "$FAKE_DNS_CONTROL_LOG"; then
+	ok 'off records its request before switching DNS'
+else
+	bad 'off consulted DNS before recording its request'
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$FAKE_LISTEN_FLAG"
+printf 'off\n' >"$TMP/requested"
+printf 'stale\n' >"$TMP/requested.tmp.12001"
+printf 'stale\n' >"$TMP/requested.rollback.12002"
+printf 'keep\n' >"$TMP/requested.tmp.not-a-pid"
+out=$(FAKE_DNS_SWITCH_RC=0 run off 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$TMP/requested.tmp.12001" ] &&
+	[ ! -e "$TMP/requested.rollback.12002" ] && [ -f "$TMP/requested.tmp.not-a-pid" ]; then
+	ok 'off cleans only stale numeric state temporaries'
+else
+	bad 'off left stale state temporaries or removed an unrelated file'
+	printf 'temp_cleanup rc=%s out=%s files=%s\n' "$rc" "$out" "$(find "$TMP" -maxdepth 1 -name 'requested*' -print)"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+: >"$FAKE_LISTEN_FLAG"
+rm -f "$TMP/requested"
+out=$(FAKE_DNS_SWITCH_RC=0 run off 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/requested")" = off ] &&
+	[ ! -e "$FAKE_LISTEN_FLAG" ]; then
+	ok 'off creates an atomic request when no prior state exists'
+else
+	bad 'off could not record a new request'
+fi
+
+reset_state
+printf 'on\n' >"$TMP/requested"
+rm -f "$FAKE_LISTEN_FLAG"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(FAKE_LISTEN=auto FAKE_DNS_ENSURE_RC=4 run on --repair 2>&1)
+rc=$?
+if [ "$rc" -eq 4 ] &&
+	[ "$(printf '%s\n' "$out" | grep -c '^health=deferred$')" -eq 1 ] &&
+	[ "$(printf '%s\n' "$out" | grep -c '^reason=dns$')" -eq 1 ] &&
+	[ -e "$FAKE_LISTEN_FLAG" ] &&
+	! grep -q '^stop instance1$' "$SERVICE_LOG" && ! grep -q zoro-exit "$STATE" &&
+	[ ! -f "$IPDIR/route" ] &&
+	! find "$TMP" -maxdepth 1 \( -name 'requested.tmp.[0-9]*' -o -name 'requested.rollback.[0-9]*' \) | grep -q .; then
+	ok 'deferred repair keeps its listener without arming new forwarding'
+else
+	bad 'deferred repair stopped the listener or left new forwarding armed'
+fi
+
+# A repair whose DNS activation fails for a real reason must take the listener and
+# its forwarding down together. The deferred case above keeps them only because
+# its listener survives.
+reset_state
+printf 'on\n' >"$TMP/requested"
+rm -f "$FAKE_LISTEN_FLAG"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(FAKE_LISTEN=auto FAKE_DNS_ENSURE_RC=1 run on --repair 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 4 ] &&
+	! grep -q '^stop instance1$' "$SERVICE_LOG" &&
+	! grep -q zoro-exit "$STATE" &&
+	! grep -q zoro-exit "$FAKE_SF_PRE_STATE" &&
+	[ -e "$FAKE_LISTEN_FLAG" ] &&
+	[ "$(cat "$TMP/requested")" = on ]; then
+	ok 'a repair whose DNS activation fails removes forwarding but keeps the listener for on-intent DNS'
+else
+	bad "a failed repair left forwarding armed or stopped a listener SmartDNS still uses [rc=$rc stop=$(grep -c '^stop instance1$' "$SERVICE_LOG")]"
+fi
+
+# A missing unit or config cannot publish anything, so an armed rule must not be
+# left behind: it diverts LAN TCP to a port with no listener.
+reset_state
+add_zoro
+# Prior request `on`: prior intent maps to zoro, fallback maps to surflare, so
+# this case distinguishes the two (with `off` they are both surflare).
+printf 'on\n' >"$TMP/requested"
+rm -f "$FAKE_LISTEN_FLAG"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(FAKE_LISTEN=none FAKE_DNS_KIND=managed ZORO_SERVICE=/nonexistent/zoro-xray run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && ! grep -q zoro-exit "$STATE" && [ ! -e "$IPDIR/route" ] &&
+	grep -q '^switch:surflare$' "$FAKE_DNS_CONTROL_LOG" &&
+	! printf '%s' "$out" | grep -qi 'command not found'; then
+	ok 'a missing service unwinds, moves DNS to the fallback, and stays quiet'
+else
+	bad "a missing service left its rule armed, DNS on the dead proxy, or noise on stderr [rc=$rc rule=$(grep -c zoro-exit "$STATE") dns=$(tr '\n' ' ' <"$FAKE_DNS_CONTROL_LOG")]"
+fi
+
+# A route that cannot even be read is a half-installed route: the branch must take
+# it down, because the shared unwind skips the delete when route_ok is false.
+reset_state
+printf 'off\n' >"$TMP/requested"
+rm -f "$FAKE_LISTEN_FLAG"
+out=$(FAKE_LISTEN=auto FAKE_IP_ROUTE_READ_FAIL=1 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && ! grep -q zoro-exit "$STATE" && [ ! -e "$IPDIR/route" ]; then
+	ok 'an unreadable route is taken down with the rule that needed it'
+else
+	bad "an unreadable route left its rule armed [rc=$rc rule=$(grep -c zoro-exit "$STATE")]"
+fi
+
+# A failed on over an already working overlay keeps what is working. Build a
+# real healthy overlay first so its rule matches what this CLI would install.
+reset_state
+printf 'on\n' >"$TMP/requested"
+out=$(FAKE_LISTEN=auto run on 2>&1) || bad "setup failed for the keep case: $out"
+printf 'on\n' >"$TMP/requested"
+out=$(FAKE_LISTEN=auto FAKE_CURL_RC=7 FAKE_HTTP=000 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q zoro-exit "$STATE" && [ -e "$FAKE_LISTEN_FLAG" ] && [ -e "$IPDIR/route" ]; then
+	ok 'a failed on keeps an inherited overlay that still has its listener'
+else
+	bad "a failed on tore down healthy inherited forwarding [rc=$rc rule=$(grep -c zoro-exit "$STATE")]"
+fi
+
+# Interrupt on an inherited overlay under request `on` that is still healthy:
+# interrupt during a DNS rule insert (classifier rule untouched).
+reset_state
+printf 'on\n' >"$TMP/requested"
+out=$(FAKE_LISTEN=auto FAKE_DNS_KIND=managed run on 2>&1) || bad "setup failed for the interrupt-keep case: $out"
+: >"$FAKE_SF_PRE_STATE"
+out=$(FAKE_LISTEN=auto FAKE_DNS_KIND=managed FAKE_DNS_INSERT_INTERRUPT=1 FAKE_TERM_FLAG="$TMP/t5.flag" run on 2>&1)
+rc=$?
+if [ "$rc" -eq 143 ] && grep -q zoro-exit "$STATE" && [ -e "$FAKE_LISTEN_FLAG" ] &&
+	! grep -q '^stop instance1$' "$SERVICE_LOG"; then
+	ok 'an interrupt on an inherited overlay keeps it and does not stop its listener'
+else
+	bad "the interrupt handler tore down a healthy inherited overlay [rc=$rc rule=$(grep -c zoro-exit "$STATE") stops=$(grep -c '^stop instance1$' "$SERVICE_LOG")]"
+fi
+
+# Keeping also requires the policy route: a rule kept while its route is missing
+# points LAN TCP at a port its packets cannot reach.
+reset_state
+add_zoro
+printf 'on\n' >"$TMP/requested"
+out=$(FAKE_LISTEN=auto FAKE_CURL_RC=7 FAKE_HTTP=000 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && ! grep -q zoro-exit "$STATE"; then
+	ok 'keep declines a rule whose policy route is missing'
+else
+	bad "keep retained a rule with no policy route [rc=$rc rule=$(grep -c zoro-exit "$STATE")]"
+fi
+
+# Interrupt before this attempt touched DNS: do not run a needless DNS restore.
+# The route is left missing so the inherited overlay cannot be kept, which
+# forces the unwind branch that would otherwise restore DNS.
+reset_state
+printf 'off\n' >"$TMP/requested"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(FAKE_LISTEN=auto FAKE_DNS_KIND=managed FAKE_NFT_INSERT_INTERRUPT=1 run on 2>&1)
+rc=$?
+if [ "$rc" -eq 143 ] && ! grep -q '^switch:' "$FAKE_DNS_CONTROL_LOG"; then
+	ok 'an interrupt before DNS activation does not restart DNS'
+else
+	bad "an interrupt before DNS activation ran a DNS switch [rc=$rc calls=$(tr '\n' ' ' <"$FAKE_DNS_CONTROL_LOG")]"
+fi
+
+# Interrupt during the zoro DNS switch: prior DNS intent must be restored.
+reset_state
+printf 'on\n' >"$TMP/requested"
+out=$(FAKE_LISTEN=auto run on 2>&1) || bad "setup failed for the dns-interrupt case: $out"
+printf 'off\n' >"$TMP/requested"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(FAKE_LISTEN=auto FAKE_DNS_SWITCH_INTERRUPT=1 run on 2>&1)
+rc=$?
+if [ "$rc" -eq 143 ] &&
+	[ "$(grep -c '^switch' "$FAKE_DNS_CONTROL_LOG")" -eq 1 ] &&
+	[ "$(cat "$TMP/requested")" = off ] &&
+	! grep -q zoro-exit "$STATE" &&
+	printf '%s' "$out" | grep -q 'interrupted; resolver reconciles'; then
+	ok 'an interrupt during DNS activation restores the request without restarting DNS in the handler'
+else
+	bad "the DNS-switch interrupt did not hand reconciliation to the controller [rc=$rc req=$(cat "$TMP/requested") calls=$(tr '\n' ' ' <"$FAKE_DNS_CONTROL_LOG")]"
+fi
+
+# P2-2 teeth: an `on` that fails with prior request `off` must not persist `on`
+# and must not leave Zoro forwarding armed under `off` intent.
+reset_state
+add_zoro
+: >"$IPDIR/route"
+printf 'off\n' >"$TMP/requested"
+out=$(FAKE_LISTEN=auto FAKE_DNS_KIND=managed FAKE_DNS_SWITCH_RC=1 run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = off ] && ! grep -q zoro-exit "$STATE"; then
+	ok 'a failed on restores prior off and does not keep Zoro forwarding under it'
+else
+	bad "failed on left request on or forwarding armed under off [rc=$rc req=$(cat "$TMP/requested") rule=$(grep -c zoro-exit "$STATE")]"
+fi
+
+# Missing-service failure cleans up state backups and prints a diagnostic.
+reset_state
+printf 'off\n' >"$TMP/requested"
+out=$(ZORO_SERVICE="$BIN/nonexistent-service" FAKE_LISTEN=auto FAKE_DNS_KIND=managed run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ -n "$out" ] && ! ls "$TMP"/requested.rollback.* >/dev/null 2>&1; then
+	ok 'missing service failure cleans up state backups and prints a diagnostic'
+else
+	bad "missing service left backup temp or silent failure [rc=$rc out=$out]"
+fi
+
+# fd 9 must be closed for the DNS controller child so an orphan cannot hold the lock.
+reset_state
+printf 'off\n' >"$TMP/requested"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(FAKE_LISTEN=auto FAKE_DNS_KIND=managed run on 2>&1)
+if ! grep -q 'fd9-open:' "$FAKE_DNS_CONTROL_LOG"; then
+	ok 'the DNS controller child does not inherit the policy lock fd'
+else
+	bad "dns_control leaked fd 9 to its child [$(grep 'fd9-open:' "$FAKE_DNS_CONTROL_LOG" | tr '\n' ' ')]"
+fi
+
+# Re-entrancy teeth: TERM at a DNS insert and a second TERM on the first nft
+# delete must not re-enter the handler (re-entry exits inside the nested call and
+# abandons the outer cleanup loop, leaving rules or route behind).
+reset_state
+add_zoro
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'off\n' >"$TMP/requested"
+: >"$FAKE_SF_PRE_STATE"
+out=$(FAKE_LISTEN=auto FAKE_DNS_KIND=managed FAKE_DNS_INSERT_INTERRUPT=1 FAKE_TERM_ON_DELETE=1 FAKE_TERM_FLAG="$TMP/ra.flag" FAKE_TERM_FLAG2="$TMP/rb.flag" run on 2>&1)
+rc=$?
+left=$(($(grep -c zoro-exit "$STATE") + $(grep -c zoro-exit "$FAKE_SF_PRE_STATE") + $(grep -c zoro-exit "$FAKE_SF_OUT_STATE") + $(grep -c zoro-exit "$FAKE_KS_OUT_STATE")))
+if [ "$rc" -eq 143 ] && [ "$left" -eq 0 ] && [ ! -e "$IPDIR/route" ] && [ "$(cat "$TMP/requested")" = off ]; then
+	ok 'a second signal during interrupt cleanup does not abandon the unwind'
+else
+	bad "interrupt cleanup was re-entered or aborted [rc=$rc left=$left route=$([ -e "$IPDIR/route" ] && echo yes || echo no)]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+rm -f "$FAKE_LISTEN_FLAG"
+: >"$FAKE_DNS_CONTROL_LOG"
+out=$(FAKE_LISTEN=auto FAKE_DNS_ENSURE_RC=4 run on --repair 2>&1)
+rc=$?
+if [ "$rc" -eq 4 ] && [ -e "$FAKE_LISTEN_FLAG" ] && ! grep -q '^stop instance1$' "$SERVICE_LOG" &&
+	grep -q zoro-exit "$STATE" && grep -q zoro-exit "$FAKE_SF_OUT_STATE" &&
+	[ -f "$IPDIR/route" ] &&
+	! find "$TMP" -maxdepth 1 \( -name 'requested.tmp.[0-9]*' -o -name 'requested.rollback.[0-9]*' \) | grep -q .; then
+	ok 'deferred repair preserves a previously healthy forwarding set'
+else
+	bad 'deferred repair discarded a previously healthy forwarding set'
+fi
+
+reset_state
 printf 'bogus\n' >"$TMP/requested"
 : >"$FAKE_DNS_CONTROL_LOG"
 out=$(run on --repair 2>&1)
@@ -3059,7 +3640,123 @@ if [ "$rc" -eq 3 ] && has "$out" 'health=unknown' &&
 else
 	bad "managed repair hid an unknown request [rc=$rc out=$out]"
 fi
-unset ZORO_DNS_CONTROL
+export ZORO_DNS_CONTROL="$BIN/dns-control"
+
+# Corrupt, empty and symlinked request records can be recovered without manual rm:
+# off replaces the record atomically (never following a symlink), on --force is
+# allowed past the prior-intent preflight, ensure says reason=request, and
+# status/check report mode=unknown rather than mode=on.
+reset_state
+printf 'bogus-value\n' >"$TMP/requested"
+out=$(FAKE_LISTEN=auto FAKE_DNS_KIND=managed run on --force 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/requested")" = on ]; then
+	ok 'on --force settles a corrupt request record under managed DNS'
+else
+	bad "on --force locked out by corrupt request [rc=$rc out=$out]"
+fi
+
+reset_state
+printf 'on\n' >"$TMP/requested"
+out=$(FAKE_LISTEN=auto run on 2>&1) || bad "setup failed for symlink off case: $out"
+printf 'PRECIOUS_TARGET\n' >"$TMP/precious"
+rm -f "$TMP/requested"
+ln -s "$TMP/precious" "$TMP/requested"
+out=$(FAKE_LISTEN=auto FAKE_DNS_KIND=managed run off 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && [ ! -L "$TMP/requested" ] && [ "$(cat "$TMP/requested")" = off ] &&
+	[ "$(cat "$TMP/precious")" = PRECIOUS_TARGET ]; then
+	ok 'off replaces a symlinked request via rename without touching its target'
+else
+	bad "off locked out or followed a symlink [rc=$rc target=$(cat "$TMP/precious") link=$([ -L "$TMP/requested" ] && echo yes || echo no)]"
+fi
+
+reset_state
+add_zoro
+: >"$FAKE_LISTEN_FLAG"
+: >"$TMP/requested"
+out=$(FAKE_LISTEN=auto FAKE_DNS_KIND=managed run off 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/requested")" = off ]; then
+	ok 'off settles an empty (0-byte) request record'
+else
+	bad "off locked out by an empty request file [rc=$rc]"
+fi
+
+reset_state
+printf 'garbage\n' >"$TMP/requested"
+out=$(FAKE_DNS_KIND=managed run ensure 2>&1)
+rc=$?
+if [ "$rc" -eq 3 ] && printf '%s\n' "$out" | grep -q '^reason=request$'; then
+	ok 'ensure reports reason=request for a corrupt request under managed DNS'
+else
+	bad "ensure gave wrong reason on corrupt request [rc=$rc out=$out]"
+fi
+
+reset_state
+add_zoro
+printf 'garbage\n' >"$TMP/requested"
+out=$(run status 2>&1)
+rc1=$?
+out2=$(run check 2>&1)
+rc2=$?
+if [ "$rc1" -eq 3 ] && [ "$rc2" -eq 3 ] && printf '%s' "$out" | grep -q 'mode=unknown' && printf '%s' "$out2" | grep -q 'mode=unknown'; then
+	ok 'status and check report mode=unknown on a corrupt request even with a rule armed'
+else
+	bad "status/check masked a corrupt request [status=$rc1 check=$rc2]"
+fi
+
+# on --repair uplink failure must emit structured deferral fields on stdout for the watchdog.
+reset_state
+printf 'on\n' >"$TMP/requested"
+rm -f "$FAKE_LISTEN_FLAG"
+out=$(FAKE_LISTEN=auto FAKE_HTTP=000 FAKE_CURL_RC=28 "$SCRIPT" on --repair 2>"$TMP/rep_err")
+rc=$?
+if [ "$rc" -eq 1 ] && has "$out" 'health=deferred' && has "$out" 'reason=uplink'; then
+	ok 'on --repair uplink probe failure reports deferred uplink health on stdout'
+else
+	bad "on --repair uplink failure did not report deferred uplink on stdout [rc=$rc out=$out]"
+fi
+
+# dns_restore_prior_intent must not select zoro when listener is down (off failure restore path).
+cat >"$BIN/dns-oneshot" <<EOF
+#!/bin/bash
+echo "\$1 \${2:-}" >> "$TMP/oneshot.log"
+if [ "\$1" = inspect ]; then echo managed; exit 0; fi
+if [ "\$1" = switch ]; then
+	if [ ! -e "$TMP/oneshot.mark" ]; then
+		: > "$TMP/oneshot.mark"
+		exit 1
+	fi
+	exit 0
+fi
+exit 0
+EOF
+chmod +x "$BIN/dns-oneshot"
+reset_state
+add_zoro
+printf 'on\n' >"$TMP/requested"
+rm -f "$FAKE_LISTEN_FLAG" "$TMP/oneshot.mark"
+: >"$TMP/oneshot.log"
+out=$(ZORO_DNS_CONTROL="$BIN/dns-oneshot" FAKE_LISTEN=none run off 2>&1)
+rc=$?
+last_sw=$(grep '^switch ' "$TMP/oneshot.log" | tail -n 1)
+if [ "$rc" -ne 0 ] && [ "$(cat "$TMP/requested")" = on ] && [ "$last_sw" = 'switch surflare' ] && ! grep -q 'switch zoro' "$TMP/oneshot.log"; then
+	ok 'off failure restore under dead listener never restores DNS to dead zoro proxy'
+else
+	bad "dns_restore_prior_intent pointed DNS at dead zoro [rc=$rc last=$last_sw log=$(tr '\n' ';' <"$TMP/oneshot.log")]"
+fi
+
+# Test-only addition (L3 verified fix probe): data-rule insert failure unwinds policy rule and route.
+reset_state
+printf 'off\n' >"$TMP/requested"
+out=$(FAKE_NFT_INSERT_FAIL_ON='tproxy ip to :7895' FAKE_LISTEN=auto run on 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && [ ! -f "$IPDIR/route" ] && [ ! -f "$IPDIR/rule" ] && ! grep -q 'zoro-exit' "$STATE" && [ "$(cat "$TMP/requested")" = off ]; then
+	ok 'failed data rule insert unwinds policy rule and route'
+else
+	bad "failed data rule insert left policy route or rule armed [rc=$rc route=$([ -f "$IPDIR/route" ] && echo yes || echo no) iprule=$([ -f "$IPDIR/rule" ] && echo yes || echo no)]"
+fi
 
 echo "pass=$pass fail=$fail"
-[ "$fail" -eq 0 ] && [ "$pass" -eq 206 ]
+[ "$fail" -eq 0 ] && [ "$pass" -eq 250 ]

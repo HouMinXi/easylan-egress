@@ -42,6 +42,8 @@ in_lab() {
 
 	# The Bash child exits even though install.sh ignores opkg's return value.
 	# A fresh marker records whether the real installer reached that boundary.
+	# The installer runs this exported function in a child Bash process.
+	# shellcheck disable=SC2329
 	opkg() {
 		printf '%s\n' "$*" >>"$INSTALL_LAB/package-call"
 		[[ $* == 'update -q' ]] || exit 83

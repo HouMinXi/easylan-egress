@@ -20,6 +20,7 @@ laptop/surflare_early_detector.sh:/usr/local/sbin/surflare_early_detector.sh:755
 laptop/surflare_node_probe.sh:/usr/local/sbin/surflare_node_probe.sh:755
 router/services/procd/surflare-watchdog:/etc/init.d/surflare-watchdog:755
 router/services/procd/surflare-bootlock:/etc/init.d/surflare-bootlock:755
+router/services/procd/zoro-xray:/etc/init.d/zoro-xray:755
 router/services/procd/surflare-rps-assert:/etc/init.d/surflare-rps-assert:755
 router/surflare_route_updater.sh:/usr/local/sbin/surflare_route_updater.sh:755
 router/ripe_fetch.py:/usr/local/sbin/ripe_fetch.py:755

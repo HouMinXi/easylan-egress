@@ -235,6 +235,7 @@ CORE_DESTS = [
     ("/usr/bin/zoro-exit", "router/zoro-exit", "755"),
     ("/etc/init.d/surflare-watchdog", "router/services/procd/surflare-watchdog", "755"),
     ("/etc/init.d/surflare-bootlock", "router/services/procd/surflare-bootlock", "755"),
+    ("/etc/init.d/zoro-xray", "router/services/procd/zoro-xray", "755"),
     ("/etc/hotplug.d/nftables/20-surflare-lan-tproxy", "router/rule/hotplug-nftables-20-surflare-lan-tproxy", "755"),
     ("/etc/surflare-lan-tproxy.nft", "router/rule/surflare-lan-tproxy.nft", "644"),
 ]
