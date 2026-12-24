@@ -37,8 +37,9 @@ description.
 - J3: canary flip rewrites EXIT_VIA_DED in the conf
 - J4: wrapper(closed) -> reattach jq output == wrapper(de1) output
   minus inbounds (shadow probes the exact production chain shape)
-- A1: EXIT_VIA_DED off -> filter-new2 output byte-identical to
-  filter-old (zero behavior change when the layer is disabled)
+- A1: EXIT_VIA_DED off -> filter-new2 output matches filter-old after
+  removing only the independent diag-socks-in inbound; that loopback
+  diagnostic remains available when the layer is disabled
 - J5: tests/filter-new2.jq byte-identical to the jq program embedded
   in router/surflare-proxy (extraction via awk, quote char via -v)
 - J3b: unquoted conf values parse like quoted ones

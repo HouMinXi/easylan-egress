@@ -47,7 +47,6 @@
 25	surflare_l4_probe.sh
 51	surflare_log_health.sh
 2191	surflare_watchdog.sh
-378	tests/ded-exit-inject.sh
 304	tests/probe_rca_test.sh
 12	tests/test_b1_invariants.sh
 49	tests/test_cn_dns_direct.sh

@@ -4,10 +4,11 @@
 #
 # EXIT_VIA_DED=1  all proxied flows chain through the dedicated SOCKS
 #                 exit.  Arrival path is the DED_VIA knob below.
-# EXIT_VIA_DED=0  layer disabled.
-#                 The wrapper's jq filter output is byte-identical
-#                 to the pre-ded-exit filter (verified by md5 in
-#                 tests/ded-exit-inject.sh), i.e. plain relay.
+# EXIT_VIA_DED=0  layer disabled. Apart from the independent
+#                 loopback diagnostic inbound, the wrapper's jq output
+#                 is byte-identical to the pre-ded-exit filter: the
+#                 injection harness removes only diag-socks-in before
+#                 comparing all other bytes.
 #
 # DED_SERVER/PORT/USER/PASS: the dedicated SOCKS endpoint sold by the
 # provider app.  Port must be numeric; incomplete or malformed config
