@@ -646,25 +646,49 @@ xray_up() {
 }
 
 ensure_xray() {
+	# Already listening: do not touch procd. A refused preflight must leave
+	# services untouched, and an idempotent republish would still be a service
+	# call on a switch that is about to be refused.
 	xray_up && return 0
+	_service_start_requested=1
 	# The lock fd stays open for this whole run, and a service that backgrounds
 	# its daemon would inherit it and hold the lock after we exit.
-	"$SERVICE" start >/dev/null 2>&1 9>&- || true
-	for _ in 1 2 3 4 5; do
-		sleep 1
+	ZORO_STATE_FILE="$STATE_FILE" "$SERVICE" start >/dev/null 2>&1 9>&- || true
+	# 25 x 0.2 s keeps the 5 s startup budget while noticing a ready listener
+	# within 0.2 s instead of a full second (faster boots and tests).
+	for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+		sleep 0.2
 		xray_up && return 0
 	done
 	return 1
 }
 
+_cleanup_state_temps() {
+	# shellcheck disable=SC3043  # OpenWrt ash supports local
+	local _f
+	for _f in "${STATE_FILE}.tmp."[0-9]* "${STATE_FILE}.rollback."[0-9]*; do
+		[ -e "$_f" ] || [ -L "$_f" ] || continue
+		[ ! -d "$_f" ] || {
+			log "WARN: refusing to remove a directory used as state temporary file $_f"
+			return 1
+		}
+		rm -f "$_f" || {
+			log "WARN: failed to remove stale state temporary file $_f"
+			return 1
+		}
+	done
+}
+
 requested_state() {
-	if [ ! -e "$STATE_FILE" ]; then
+	if [ -L "$STATE_FILE" ] || { [ -e "$STATE_FILE" ] && [ ! -f "$STATE_FILE" ]; }; then
+		echo unknown
+	elif [ ! -e "$STATE_FILE" ]; then
 		echo unset
-	elif [ ! -s "$STATE_FILE" ]; then
+	elif [ ! -r "$STATE_FILE" ] || [ ! -s "$STATE_FILE" ]; then
 		echo unknown
 	else
-		# Normalize CR/spaces, but never guess an unrecognized value.
-		case "$(tr -d ' \r' <"$STATE_FILE")" in
+		# Strip spaces/CR/LF, but never guess an unrecognized value.
+		case "$(tr -d ' \r\n' <"$STATE_FILE")" in
 		on) echo on ;;
 		off) echo off ;;
 		*) echo unknown ;;
@@ -684,7 +708,7 @@ probe_once() {
 	_probe_curl_exit=0
 	_code=$("$CURL" -sS --max-time "$PROBE_TIMEOUT" \
 		--socks5-hostname "127.0.0.1:$SOCKS_PORT" \
-		-o /dev/null -w '%{http_code}' -- "$PROBE_URL" 2>/dev/null) || {
+		-o /dev/null -w '%{http_code}' -- "$PROBE_URL" 2>/dev/null 9>&-) || {
 		_probe_curl_exit=$?
 		_code=000
 	}
@@ -711,7 +735,8 @@ dns_control() {
 		[ "$(basename -- "$(dirname -- "$0")")" = router ] &&
 		[ -f "$(dirname -- "$0")/../tests/test_zoro_exit_check.sh" ]; then
 		if [ -n "${ZORO_DNS_CONTROL:-}" ]; then
-			"$ZORO_DNS_CONTROL" "$@"
+			# Close fd 9: a surviving DNS child must never hold the policy lock.
+			"$ZORO_DNS_CONTROL" "$@" 9>&-
 			return $?
 		fi
 		_root="${_self%/router/zoro-exit}"
@@ -740,7 +765,7 @@ dns_control() {
 		ensure) _smartdns_ensure_exit "$3" ;;
 		*) exit 3 ;;
 		esac
-	' _ "$_watchdog" "$@"
+	' _ "$_watchdog" "$@" 9>&-
 }
 
 dns_preflight() {
@@ -752,18 +777,24 @@ dns_preflight() {
 	esac
 	case "$(session_mode):$(requested_state)" in
 	surflare:on | surflare:off | surflare:unset | retired:on | retired:off | retired:unset) return 0 ;;
-	*)
-		log "invalid requested/session state for managed DNS"
-		return 3
-		;;
 	esac
+	# An explicit off, or an operator's `on --force`, is how a corrupt request
+	# record gets replaced: those verbs only need session_mode to pick the DNS
+	# mode, not a readable previous intent string.
+	if [ "${1:-}" = allow-unknown-request ]; then
+		case "$(session_mode)" in
+		surflare | retired) return 0 ;;
+		esac
+	fi
+	log "invalid requested/session state for managed DNS"
+	return 3
 }
 
 dns_mode_for_request() {
 	case "$(session_mode):$1" in
 	surflare:on | retired:on) printf 'zoro\n' ;;
-	surflare:off | surflare:unset) printf 'surflare\n' ;;
-	retired:off | retired:unset) printf 'blocked\n' ;;
+	surflare:off | surflare:unset | surflare:unknown) printf 'surflare\n' ;;
+	retired:off | retired:unset | retired:unknown) printf 'blocked\n' ;;
 	*) return 3 ;;
 	esac
 }
@@ -787,8 +818,13 @@ dns_ensure_current() {
 dns_restore_prior_intent() {
 	[ "$_dns_managed" != unmanaged ] || return 0
 	# shellcheck disable=SC3043
-	local _dns_prior
-	_dns_prior=$(dns_mode_for_request "$(requested_state)") || return 3
+	local _dns_prior _dns_request=${1:-$(requested_state)}
+	_dns_prior=$(dns_mode_for_request "$_dns_request") || return 3
+	# Never point the resolver at a closed port. When prior intent is zoro but
+	# no listener is running, use the mode this box can still serve.
+	if [ "$_dns_prior" = zoro ] && ! xray_up; then
+		_dns_prior=$(dns_mode_for_request off) || return 3
+	fi
 	dns_control switch "$_dns_prior" >/dev/null
 }
 
@@ -799,6 +835,11 @@ acquire_lock() {
 	# Suppress the probe's own diagnostic, not the calling shell's stderr.
 	command -v flock >/dev/null 2>&1 ||
 		die "flock is required to serialise the switch; it is missing from PATH"
+	# A FIFO or a directory here would block or fail the open below; refuse it
+	# by name so the caller sees why instead of hanging inside the switch.
+	if [ -L "$LOCK_FILE" ] || { [ -e "$LOCK_FILE" ] && [ ! -f "$LOCK_FILE" ]; }; then
+		die "lock file $LOCK_FILE is not a regular file"
+	fi
 	if ! true 2>/dev/null >>"$LOCK_FILE"; then
 		die "cannot open the lock file $LOCK_FILE"
 	fi
@@ -854,6 +895,43 @@ insert_zoro_data_rule() {
 	fi
 }
 
+_rollback_started_listener() {
+	# Only a listener this invocation asked procd to start is ours to remove.
+	# Read the flags with defaults: this helper is file level and must not
+	# depend on where a caller initialises them.
+	[ "${_service_start_requested:-0}" = 1 ] || return 0
+	[ "${_retain_started_listener:-0}" = 1 ] && return 0
+	# Never stop the listener when the prior request is `on`. While that file
+	# says `on`, the watchdog's SmartDNS controller targets mode `zoro`, whose
+	# only upstream is socks5 on this proxy's port. Stopping it here while LAN
+	# TCP falls back leaves resolution dead even though the listener works.
+	[ "${_previous_requested:-}" = on ] && return 0
+	# rc.common stop with no instance deletes the procd registration and its
+	# interface triggers. Remove only instance1 so retained forwarding keeps
+	# its owner registered.
+	"$SERVICE" stop instance1 9>&- >/dev/null 2>&1 ||
+		log "WARN: failed to stop the listener started by this attempt"
+	return 0
+}
+
+_unwind_forwarding() {
+	# shellcheck disable=SC3043  # OpenWrt ash supports local
+	# Teardown of this CLI's mechanism: classifier handles, owned DNS bodies,
+	# and either half of the policy route (add_route writes them separately,
+	# so a signal between them can leave one). mark 0x2 / table 101 have one
+	# writer, this CLI. Listener rollback runs under its own conditions.
+	local _h
+	for _h in $(rule_handles); do
+		"$NFT" delete rule inet sw_lan_tproxy prerouting handle "$_h" 2>/dev/null || true
+	done
+	drop_dns_rules
+	{ "$IP" rule 2>/dev/null | grep -Eq "fwmark 0x0*2 lookup ${TABLE}( |$)" ||
+		"$IP" route show table "$TABLE" 2>/dev/null | grep -Fq 'local default'; } &&
+		del_route
+	_rollback_started_listener
+	return 0
+}
+
 do_on() {
 	_force=0
 	_repair=0
@@ -875,7 +953,11 @@ do_on() {
 			return 3
 		fi
 	fi
-	dns_preflight || die "managed DNS state validation failed"
+	if [ "$_force" -eq 1 ]; then
+		dns_preflight allow-unknown-request || die "managed DNS state validation failed"
+	else
+		dns_preflight || die "managed DNS state validation failed"
+	fi
 	# Recovery may start a dead listener, but must not override a queued off.
 	if [ "$_repair" -eq 1 ]; then
 		if [ "$_req" != on ]; then
@@ -904,92 +986,218 @@ do_on() {
 	if [ -z "$_anchor" ]; then
 		_anchor=${_ret:-$(tombstone_handle)}
 	fi
-	[ -x "$SERVICE" ] || die "xray service missing: $SERVICE"
-	[ -r "$CONFIG" ] || die "xray config missing: $CONFIG"
-	ensure_xray || die "xray tproxy $PORT is not listening"
-	probe_once || die "Zoro uplink probe failed (HTTP $_probe_code, curl transfer exit $_probe_curl_exit); not switching"
+	_previous_requested=$(requested_state)
+	if [ "$_force" -eq 0 ] && { [ -L "$STATE_FILE" ] || { [ -e "$STATE_FILE" ] && [ ! -f "$STATE_FILE" ]; }; }; then
+		die "requested state is not a regular file; refusing to replace it"
+	fi
+	_service_start_requested=0
+	_retain_started_listener=0
+	_requested_tmp="${STATE_FILE}.tmp.$$"
+	_requested_backup="${STATE_FILE}.rollback.$$"
+	_cleanup_state_temps || die "unsafe stale state temporary files"
+	_requested_has_backup=0
+	if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+		if ! cp -p "$STATE_FILE" "$_requested_backup"; then
+			rm -f "$_requested_tmp" "$_requested_backup"
+			die "failed to preserve requested state"
+		fi
+		_requested_has_backup=1
+	fi
+	_restore_requested_state() {
+		# Only a regular prior file is restored; an absent or previously
+		# symlink/non-regular record is removed rather than recreated.
+		if [ "$_previous_requested" != unset ] && [ "${_requested_has_backup:-0}" = 1 ]; then
+			mv -fT "$_requested_backup" "$STATE_FILE"
+		else
+			[ ! -e "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] || rm -f "$STATE_FILE" 2>/dev/null
+			[ ! -e "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]
+		fi
+	}
+	_keep_existing_forwarding() {
+		# Never leave Zoro forwarding armed under an `off` or absent request.
+		[ "$_previous_requested" = on ] || return 1
+		[ "$_had_rule" -eq 1 ] && [ "$_replaced_rule" -eq 0 ] || return 1
+		# Keeping only makes sense while the whole mechanism works: a rule over
+		# a dead port is the outage the teardown exists to prevent, and a rule
+		# without its policy route sends packets into an empty table.
+		xray_up && route_ok || return 1
+		_retain_started_listener=1
+		log "on: keeping requested state and listener for existing forwarding"
+	}
+	# Snapshot what is armed now, before this attempt changes anything. A repair
+	# that fails before the rule work must still tell an overlay it inherited
+	# from one it created, otherwise it stops a listener and leaves forwarding
+	# it did not install pointing at a closed port.
+	_had_rule=0
+	_replaced_rule=0
+	[ -n "$(rule_handles)" ] && _had_rule=1
+	# Armed before the record: a signal from here on must leave the box in the
+	# state the explicit failure branches below produce. Restoring the request and
+	# stopping the listener is not enough: by the time a signal lands, the rule and
+	# the route can already be armed, and stopping their owner alone would point
+	# forwarding at a closed port with nothing left to repair it.
+	_on_interrupted() {
+		# Ignore further signals during cleanup (trap - would let a second
+		# SIGTERM kill us halfway through the unwind).
+		trap '' INT TERM HUP
+		rm -f "$_requested_tmp"
+		_restore_requested_state || log "WARN: failed to restore requested state"
+		rm -f "$_requested_backup"
+		if ! _keep_existing_forwarding; then
+			_unwind_forwarding
+		fi
+		# Do not start a SmartDNS transaction inside a signal handler. ash
+		# defers a trap until a running foreground child finishes, so a long
+		# restore here starts after its budget window is already spent and gets
+		# SIGKILLed between SmartDNS stop and start. The resolver's controller
+		# derives its target from the restored request file and converges it on
+		# the watchdog's next pass with no kill timer over it.
+		log "WARN: interrupted; resolver reconciles to the restored request via watchdog (run zoro-exit off if DNS is not restored and watchdog is stopped)"
+		exit "$1"
+	}
+	trap '_on_interrupted 130' INT
+	trap '_on_interrupted 143' TERM
+	trap '_on_interrupted 129' HUP
+	if [ ! -x "$SERVICE" ] || [ ! -r "$CONFIG" ]; then
+		# Nothing can be published from here, so this CLI's own forwarding must
+		# not stay armed over a port with no listener.
+		if ! xray_up; then
+			_unwind_forwarding
+			# The resolver still points at this proxy, and restoring the recorded
+			# intent would select it again because the recorded intent is `on`.
+			# Move DNS to the mode the box can still use, matching where the
+			# forwarding just fell back.
+			if [ "$_dns_managed" != unmanaged ]; then
+				_dns_lost_mode=$(dns_mode_for_request off) &&
+					dns_control switch "$_dns_lost_mode" >/dev/null ||
+					log "WARN: DNS still points at the missing exit; run zoro-exit off to move it"
+			fi
+		fi
+		rm -f "$_requested_tmp" "$_requested_backup"
+		if [ ! -x "$SERVICE" ]; then
+			die "xray service missing: $SERVICE"
+		fi
+		die "xray config missing: $CONFIG"
+	fi
+	if ! printf 'on\n' >"$_requested_tmp" ||
+		! chmod 644 "$_requested_tmp" ||
+		[ -d "$STATE_FILE" ] ||
+		! mv -fT "$_requested_tmp" "$STATE_FILE" ||
+		! sync ||
+		[ ! -f "$STATE_FILE" ] ||
+		[ "$(cat "$STATE_FILE" 2>/dev/null)" != on ]; then
+		rm -f "$_requested_tmp"
+		_restore_requested_state || log "WARN: failed to restore requested state"
+		die "failed to record requested state"
+	fi
+	if ! ensure_xray; then
+		rm -f "$_requested_tmp"
+		_restore_requested_state || log "WARN: failed to restore requested state"
+		if ! _keep_existing_forwarding; then
+			_unwind_forwarding
+		fi
+		die "xray tproxy $PORT is not listening"
+	fi
+	if ! probe_once; then
+		rm -f "$_requested_tmp"
+		_restore_requested_state || log "WARN: failed to restore requested state"
+		if ! _keep_existing_forwarding; then
+			_unwind_forwarding
+		fi
+		[ "$_repair" -eq 0 ] || printf 'health=deferred\nreason=uplink\n'
+		die "Zoro uplink probe failed (HTTP $_probe_code, curl transfer exit $_probe_curl_exit); not switching"
+	fi
 	add_route
 	route_ok || {
-		del_route
+		_restore_requested_state || log "WARN: failed to restore requested state"
+		# The route and the rule are one mechanism: taking the route away while a
+		# kept rule stays armed leaves forwarding with no way out.
+		if ! _keep_existing_forwarding; then
+			_unwind_forwarding
+		fi
 		die "failed to install fwmark $MARK route"
 	}
 
 	# A stale or foreign rule is removed and replaced, not treated as success.
-	_had_rule=0
-	[ -n "$(rule_handles)" ] && _had_rule=1
-	if [ -n "$(rule_handles)" ] && { ! order_ok || ! rule_ok; }; then
+	if [ -n "$(rule_handles)" ] && ! data_rule_ready; then
+		# Counted as replaced before the deletes: a signal inside this loop must not
+		# make the interrupt handler believe the inherited forwarding survived.
+		_replaced_rule=1
 		for h in $(rule_handles); do
 			"$NFT" delete rule inet sw_lan_tproxy prerouting handle "$h" 2>/dev/null || true
 		done
 	fi
+	_on_rule_failure() {
+		# shellcheck disable=SC3043  # OpenWrt ash supports local
+		local _msg="$1"
+		_restore_requested_state || log "WARN: failed to restore requested state"
+		if ! _keep_existing_forwarding; then
+			_unwind_forwarding
+		fi
+		die "$_msg"
+	}
 	if [ -z "$(rule_handles)" ] && ! insert_zoro_data_rule "$_anchor"; then
-		del_route
-		die "failed to install the Zoro tproxy rule"
+		_on_rule_failure "failed to install the Zoro tproxy rule"
 	fi
 
 	if [ -n "$sh" ]; then
-		data_rule_ready || {
-			for h in $(rule_handles); do
-				"$NFT" delete rule inet sw_lan_tproxy prerouting handle "$h" 2>/dev/null || true
-			done
-			del_route
-			die "Zoro rule is missing, misplaced, or does not match the configured port/mark"
-		}
+		data_rule_ready || _on_rule_failure "Zoro rule is missing, misplaced, or does not match the configured port/mark"
 	elif [ -n "$_anchor" ]; then
-		order_before_tombstone && rule_ok || {
-			for h in $(rule_handles); do
-				"$NFT" delete rule inet sw_lan_tproxy prerouting handle "$h" 2>/dev/null || true
-			done
-			del_route
-			die "Zoro rule is behind the Surflare tombstone or does not match the port/mark"
-		}
+		order_before_tombstone && rule_ok || _on_rule_failure "Zoro rule is behind the Surflare tombstone or does not match the port/mark"
 	else
-		rule_ok || {
-			for h in $(rule_handles); do
-				"$NFT" delete rule inet sw_lan_tproxy prerouting handle "$h" 2>/dev/null || true
-			done
-			del_route
-			die "Zoro rule does not match the configured port/mark"
-		}
+		rule_ok || _on_rule_failure "Zoro rule does not match the configured port/mark"
 	fi
 
 	ensure_dns_rules || {
-		# These rules were already in place before this run, so a DNS-side
-		# failure says nothing about them: removing them would turn a repair
-		# attempt into an outage.  Leave the switch and report the failure.
-		if [ "$_had_rule" -eq 0 ]; then
-			for h in $(rule_handles); do
-				"$NFT" delete rule inet sw_lan_tproxy prerouting handle "$h" 2>/dev/null || true
-			done
-			drop_dns_rules
-			del_route
+		# Keep the prior state only when its live forwarding and listener survive.
+		# Otherwise remove this attempt's rules and restore the saved request.
+		_restore_requested_state || log "WARN: failed to restore requested state"
+		if ! _keep_existing_forwarding; then
+			_unwind_forwarding
 		fi
 		die "failed to install the DNS exit rules"
 	}
 
 	if [ "$_repair" -eq 1 ]; then
-		dns_ensure_current || return $?
+		dns_ensure_current
+		_rc=$?
+		if [ "$_rc" -eq 4 ]; then
+			# DNS activation is a routine asynchronous handoff. Keep the
+			# listener that this repair just restored, but do not leave newly
+			# armed forwarding while activation is still pending.
+			if [ "$_had_rule" -eq 0 ] || [ "$_replaced_rule" -eq 1 ]; then
+				for h in $(rule_handles); do
+					"$NFT" delete rule inet sw_lan_tproxy prerouting handle "$h" 2>/dev/null || true
+				done
+				drop_dns_rules
+				del_route
+			fi
+			trap - INT TERM HUP
+			rm -f "$_requested_tmp" "$_requested_backup"
+			return 4
+		fi
+		if [ "$_rc" -ne 0 ]; then
+			_restore_requested_state || log "WARN: failed to restore requested state"
+			# The same decision as every other failure path: keep an inherited
+			# overlay only when its listener survived, otherwise take the
+			# forwarding down with the listener rather than leave a dead port.
+			if ! _keep_existing_forwarding; then
+				_unwind_forwarding
+			fi
+			trap - INT TERM HUP
+			return "$_rc"
+		fi
 	elif [ "$_dns_managed" != unmanaged ] && ! dns_control switch zoro >/dev/null; then
-		dns_restore_prior_intent || log "WARN: prior DNS activation could not be restored"
-		if [ "$_had_rule" -eq 0 ]; then
-			for h in $(rule_handles); do
-				"$NFT" delete rule inet sw_lan_tproxy prerouting handle "$h" 2>/dev/null || true
-			done
-			drop_dns_rules
-			del_route
+		_restore_requested_state || log "WARN: failed to restore requested state"
+		if _keep_existing_forwarding; then
+			dns_restore_prior_intent "$_previous_requested" ||
+				log "WARN: DNS may be in a partially rewritten state; run zoro-exit check"
+			die "selected DNS activation failed; existing forwarding was kept and prior DNS restoration was attempted"
 		fi
-		die "selected DNS activation failed; listener retained"
-	fi
-	if ! printf 'on\n' >"$STATE_FILE"; then
-		dns_restore_prior_intent || log "WARN: prior DNS activation could not be restored"
-		if [ "$_had_rule" -eq 0 ]; then
-			for h in $(rule_handles); do
-				"$NFT" delete rule inet sw_lan_tproxy prerouting handle "$h" 2>/dev/null || true
-			done
-			drop_dns_rules
-			del_route
-		fi
-		die "failed to record requested state"
+		_unwind_forwarding
+		dns_restore_prior_intent "$_previous_requested" ||
+			log "WARN: DNS may be in a partially rewritten state; run zoro-exit check"
+		die "selected DNS activation failed; failure cleanup ran, run zoro-exit status"
 	fi
 	if [ "$_sess" = retired ]; then
 		log "on: LAN TCP -> $PORT; router DNS -> $PORT (SESSION_MODE=retired)"
@@ -999,6 +1207,8 @@ do_on() {
 	if [ "$_repair" -eq 1 ]; then
 		printf 'health=repaired\nreason=xray\n'
 	fi
+	trap - INT TERM HUP
+	rm -f "$_requested_tmp" "$_requested_backup"
 }
 
 inspect_zoro_state() {
@@ -1082,21 +1292,20 @@ data_rule_ready() {
 
 do_ensure() {
 	# Repair what is still asked for, and report what was wrong.  Reads the
-	# request file under the lock, never writes it, never starts the service and
-	# never runs the uplink probe: "on" owns those decisions. Managed DNS
-	# drift is handed to the watchdog without a service restart here.
+	# request file under the lock, never writes it and never starts the service.
+	# Managed DNS drift is handed to the watchdog without a service restart here.
 	[ $# -eq 0 ] || usage
 	_MODE=ensure
 	acquire_lock
+	if [ "$(requested_state)" = unknown ]; then
+		printf 'health=unknown\nreason=request\n'
+		return 3
+	fi
 	if ! dns_preflight; then
 		printf 'health=unknown\nreason=dns-configuration\n'
 		return 3
 	fi
 	case "$(requested_state)" in
-	unknown)
-		printf 'health=unknown\nreason=request\n'
-		return 3
-		;;
 	unset | off)
 		dns_ensure_current || return $?
 		# Nobody is asking for the switch.  Leftovers of an interrupted run are
@@ -1136,6 +1345,17 @@ do_ensure() {
 		# dead listener defers instead of arming them.
 		printf 'health=deferred\nreason=xray\n'
 		return 4
+	fi
+	# Boot may provide a listener without ever proving its upstream, so arming
+	# forwarding from nothing needs a probe. Repairing an armed set does not:
+	# leaving a diverting rule in place because the uplink probe failed turns a
+	# missing route or a misordered rule into an outage that used to heal in one
+	# cycle, and the rule keeps sending LAN TCP to a port nothing reaches.
+	if [ -z "$(rule_handles)" ]; then
+		if ! probe_once; then
+			printf 'health=deferred\nreason=uplink\n'
+			return 4
+		fi
 	fi
 	_reason=none
 	if ! route_ok; then
@@ -1191,6 +1411,19 @@ do_ensure() {
 	return 0
 }
 
+_restore_off_request() {
+	if [ "$_off_previous" != unset ] && [ "${_off_has_backup:-0}" = 1 ]; then
+		mv -fT "$_off_backup" "$STATE_FILE" || return 1
+	else
+		# Prior record was absent or a symlink/non-regular file: remove, never recreate.
+		rm -f "$STATE_FILE" 2>/dev/null
+		[ ! -e "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] || return 1
+	fi
+	if [ "$_off_dns_started" -eq 1 ]; then
+		dns_restore_prior_intent || log "WARN: prior DNS activation could not be restored"
+	fi
+}
+
 do_off() {
 	_force=0
 	if [ $# -gt 0 ]; then
@@ -1199,7 +1432,7 @@ do_off() {
 	fi
 	_DNS_OFF_WAIT=1
 	acquire_lock
-	dns_preflight || die "managed DNS state validation failed"
+	dns_preflight allow-unknown-request || die "managed DNS state validation failed"
 	inspect_zoro_state || die "nft or route state is not readable; refusing to stop the service while rules may remain"
 	_sess=$(session_mode)
 	if [ "$_sess" = unknown ] && [ "$_force" -eq 0 ]; then
@@ -1214,22 +1447,67 @@ do_off() {
 	elif [ -z "$(surflare_handle)" ] && [ "$_force" -eq 0 ]; then
 		die "Surflare tproxy :10800 rule missing; remove the Zoro rule with 'off --force'"
 	fi
+	# Writing off uses mv -f of our own temp file, which replaces a symlink
+	# inode rather than following it: off is the way an operator clears a bad record.
+	_off_previous=$(requested_state)
+	_off_tmp="${STATE_FILE}.tmp.$$"
+	_off_backup="${STATE_FILE}.rollback.$$"
+	_cleanup_state_temps || die "unsafe stale state temporary files"
+	_off_has_backup=0
+	if [ "$_off_previous" != unset ] && [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+		cp -p "$STATE_FILE" "$_off_backup" || die "failed to preserve requested state"
+		_off_has_backup=1
+	fi
+	_off_dns_started=0
+	# Armed before the record: a signal between writing `off` and reaching the
+	# handler would otherwise leave the request changed with nothing restoring it.
+	trap 'trap "" INT TERM HUP; _restore_off_request || log "WARN: failed to restore requested state"; exit 130' INT
+	trap 'trap "" INT TERM HUP; _restore_off_request || log "WARN: failed to restore requested state"; exit 143' TERM
+	trap 'trap "" INT TERM HUP; _restore_off_request || log "WARN: failed to restore requested state"; exit 129' HUP
+	if ! printf 'off\n' >"$_off_tmp" || ! chmod 644 "$_off_tmp" ||
+		[ -d "$STATE_FILE" ] ||
+		! mv -fT "$_off_tmp" "$STATE_FILE" ||
+		! sync ||
+		[ "$(cat "$STATE_FILE" 2>/dev/null)" != off ]; then
+		rm -f "$_off_tmp"
+		_restore_off_request || log "WARN: failed to restore requested state"
+		die "failed to record requested state"
+	fi
 	if [ "$_dns_managed" != unmanaged ]; then
-		_dns_off_mode=$(dns_mode_for_request off) || die "invalid off DNS mode"
-		dns_control switch "$_dns_off_mode" >/dev/null || die "replacement DNS activation failed; listener retained"
+		_dns_off_mode=$(dns_mode_for_request off) || {
+			_restore_off_request || log "WARN: failed to restore requested state"
+			die "invalid off DNS mode"
+		}
+		_off_dns_started=1
+		if ! dns_control switch "$_dns_off_mode" >/dev/null; then
+			_restore_off_request || log "WARN: failed to restore requested state"
+			die "replacement DNS activation failed; listener retained"
+		fi
 	fi
 	remove_snapshot
-	inspect_zoro_state || die "cleanup verification is unreadable; refusing to stop the service"
-	[ "$_snapshot_residue" -eq 0 ] || die "Zoro rules or policy route still present after off"
+	if ! inspect_zoro_state; then
+		_restore_off_request || log "WARN: failed to restore requested state"
+		die "cleanup verification is unreadable; refusing to stop the service"
+	fi
+	if [ "$_snapshot_residue" -ne 0 ]; then
+		_restore_off_request || log "WARN: failed to restore requested state"
+		die "Zoro rules or policy route still present after off"
+	fi
 	if [ "$_snapshot_preserved" -gt 0 ]; then
 		# A tagged rule this CLI does not own is left in place on purpose.
 		# Saying nothing here used to read as a clean removal.
 		log "off: WARN: ${_snapshot_preserved} tagged rule(s) this CLI does not own were left in place"
 		printf 'preserved_tagged_rules=%s\n' "$_snapshot_preserved"
 	fi
-	printf 'off\n' >"$STATE_FILE" || die "failed to record requested state"
 	_stop_rc=0
-	"$SERVICE" stop >/dev/null 2>&1 9>&- || _stop_rc=$?
+	# Disarm before the backup is removed: a signal in between would otherwise
+	# report a restore failure on a run that did complete the off.
+	trap - INT TERM HUP
+	rm -f "$_off_tmp" "$_off_backup"
+	# rc.common's own stop() ends in an `if` with no else and reports 0 whatever
+	# procd answered, so this branch only tells the truth for a service script
+	# that returns a status itself. `status` and `check` report the outcome.
+	"$SERVICE" stop instance1 >/dev/null 2>&1 9>&- || _stop_rc=$?
 	if [ "$_sess" = retired ]; then
 		log "off: Zoro rule removed; retired reject + killswitch remain active"
 	elif [ -n "$(surflare_handle)" ]; then
@@ -1265,7 +1543,7 @@ probe_dns() {
 	DNS_PROBE_ADDR="$DNS_PROBE_ADDR" DNS_PROBE_PORT="${DNS_PROBE_PORT:-53}" \
 		DNS_PROBE_SENT="$_probe_sent" \
 		DNS_HELPER="${DNS_HELPER:-/usr/local/lib/surflare/smartdns_exit.py}" \
-		"$DNSPY" - <<'PYEOF' >/dev/null 2>&1
+		"$DNSPY" - <<'PYEOF' >/dev/null 2>&1 9>&-
 import os
 import subprocess
 import sys
@@ -1322,13 +1600,13 @@ _do_check() {
 		return 4
 	fi
 
+	_req=$(requested_state)
+	if [ "$_req" = unknown ]; then
+		printf 'mode=unknown\nnft=ok\nprobe_scope=socks\nroute=unknown\nxray_listening=%s\n' "$(xray_up && echo yes || echo no)"
+		printf 'fallback=unknown\norder=unknown\nprobe_http=skipped\nprobe=skipped\n'
+		return 3
+	fi
 	if [ -z "$(rule_handles)" ]; then
-		_req=$(requested_state)
-		if [ "$_req" = unknown ]; then
-			printf 'mode=unknown\nnft=ok\nprobe_scope=socks\nroute=unknown\nxray_listening=%s\n' "$(xray_up && echo yes || echo no)"
-			printf 'fallback=unknown\norder=unknown\nprobe_http=skipped\nprobe=skipped\n'
-			return 3
-		fi
 		if [ "$_req" = on ]; then
 			printf 'mode=lost\nnft=ok\nprobe_scope=socks\n'
 			printf 'route=%s\n' "$(route_ok && echo ok || echo missing)"
@@ -1431,14 +1709,14 @@ do_status() {
 		printf 'mode=lost\nnft=missing\nreason=no-table\n'
 		return 4
 	fi
-	if [ -n "$(rule_handles)" ]; then
+	_req=$(requested_state)
+	if [ "$_req" = unknown ]; then
+		mode=unknown
+	elif [ -n "$(rule_handles)" ]; then
 		mode=on
 	else
 		mode=off
-		case "$(requested_state)" in
-		on) mode=lost ;;
-		unknown) mode=unknown ;;
-		esac
+		[ "$_req" = on ] && mode=lost
 	fi
 	printf 'mode=%s\nnft=ok\n' "$mode"
 	printf 'route=%s\n' "$(route_ok && echo ok || echo missing)"

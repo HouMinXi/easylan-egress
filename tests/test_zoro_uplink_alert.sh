@@ -37,6 +37,7 @@ awk '/^_zoro_uplink_alert\(\) \{/ { i = 1 }
 	i && /^}$/ { exit }' "$WD" >"$TMP/func.sh"
 if [ ! -s "$TMP/func.sh" ] || [ "$(wc -l <"$TMP/func.sh")" -gt 110 ]; then
 	bad "could not extract _zoro_uplink_alert (lines=$(wc -l <"$TMP/func.sh" 2>/dev/null || echo 0))"
+
 	echo "RESULT: $pass passed, $fail failed"
 	exit 1
 fi
@@ -374,6 +375,101 @@ else
 	bad "healthy or retired branch does not call the uplink probe"
 fi
 
+# Request-record trust contract on the uplink path (P3 batch + L2 F7 / L5 P2-3).
+probe_count_run() {
+	: >"$TMP/resolved"
+	: >"$TMP/probes"
+	PROBE_CODE="$2" STATE_MODE="$1" Nft_output="$RULE" bash -c '
+		. "$1"
+		nft() { printf "%s\n" "$Nft_output"; return 0; }
+		curl() { echo x >> "$TMP/probes"; printf "%s" "$PROBE_CODE"; return 7; }
+		log() { :; }
+		_deliver_alert() { echo alert >> "$TMP/probes"; return 0; }
+		_resolve_first_fault_episode() { echo "$1" >> "$TMP/resolved"; }
+		ZORO_STATE_FILE="$TMP/state"
+		ZORO_ALERT_STAMP_DIR="$TMP/surflare"
+		_zoro_uplink_alert
+		rc=$?
+		wait
+		exit "$rc"
+	' _ "$TMP/func.sh" >/dev/null 2>&1
+	[ "$?" -eq 0 ] || echo "RUN_FAILED" >>"$TMP/resolved"
+}
+
+printf 'on\n' >"$TMP/real_req"
+rm -f "$TMP/state"
+ln -s "$TMP/real_req" "$TMP/state"
+rm -f "$TMP/surflare/zoro_uplink_down.stamp"
+probe_count_run symlink "$TMP/func.sh"
+if [ ! -s "$TMP/probes" ] && [ ! -s "$TMP/resolved" ]; then
+	ok "uplink alert refuses a symlinked request without resolving its episode"
+else
+	bad "uplink alert probed or resolved on a symlinked request [probes=$(cat "$TMP/probes") res=$(cat "$TMP/resolved")]"
+fi
+
+rm -f "$TMP/state"
+: >"$TMP/state"
+probe_count_run empty "$TMP/func.sh"
+if [ ! -s "$TMP/probes" ] && [ ! -s "$TMP/resolved" ]; then
+	ok "uplink alert treats an empty request record as unknown, not off"
+else
+	bad "uplink alert resolved its episode on an empty request record"
+fi
+
+printf 'off\n' >"$TMP/state"
+probe_count_run off "$TMP/func.sh"
+if [ ! -s "$TMP/probes" ] && [ "$(cat "$TMP/resolved")" = zoro_uplink ]; then
+	ok "uplink alert resolves its episode on an explicit off request"
+else
+	bad "uplink alert did not resolve its episode on an explicit off"
+fi
+
+# _smartdns_exit_mode must refuse symlinks like the CLI and procd unit.
+sm_symlink_out=$(SURFLARE_MODE_CONF=/dev/null bash -c '
+	printf "on\n" >"$1/real_sm"
+	ln -sf "$1/real_sm" "$1/sym_sm"
+	. "$2" --source-only >/dev/null 2>&1 || exit 9
+	ZORO_STATE_FILE="$1/sym_sm" SESSION_MODE=surflare
+	export ZORO_STATE_FILE SESSION_MODE
+	_smartdns_exit_mode' _ "$TMP" "$(pwd)/$WD" 2>/dev/null)
+sm_rc=$?
+if [ "$sm_rc" -eq 3 ] && [ -z "$sm_symlink_out" ]; then
+	ok "_smartdns_exit_mode refuses a symlinked request record"
+else
+	bad "_smartdns_exit_mode followed a symlink [rc=$sm_rc out=$sm_symlink_out]"
+fi
+
+_sm_fail=0
+for _pair in 1 2 3; do
+	case "$_pair" in
+	1)
+		printf '\non\n' >"$TMP/sm_req"
+		_want=zoro
+		;;
+	2)
+		printf 'o\nn\n' >"$TMP/sm_req"
+		_want=zoro
+		;;
+	3)
+		printf '\noff\n' >"$TMP/sm_req"
+		_want=surflare
+		;;
+	esac
+	_out=$(SURFLARE_MODE_CONF=/dev/null bash -c '
+		. "$1" --source-only >/dev/null 2>&1 || exit 9
+		ZORO_STATE_FILE="$2" SESSION_MODE=surflare
+		export ZORO_STATE_FILE SESSION_MODE
+		_smartdns_exit_mode
+	' _ "$(pwd)/$WD" "$TMP/sm_req" 2>/dev/null)
+	_rc=$?
+	if [ "$_rc" -ne 0 ] || [ "$_out" != "$_want" ]; then _sm_fail=1; fi
+done
+if [ "$_sm_fail" -eq 0 ]; then
+	ok "_smartdns_exit_mode strips LF consistently with requested_state"
+else
+	bad "_smartdns_exit_mode diverged on newline-bearing request record [last_rc=$_rc last_out=$_out want=$_want]"
+fi
+
 echo "RESULT: $pass passed, $fail failed"
 # A count pin, so deleting an assertion cannot read as a pass.
-[ "$fail" -eq 0 ] && [ "$pass" -eq 27 ]
+[ "$fail" -eq 0 ] && [ "$pass" -eq 32 ]

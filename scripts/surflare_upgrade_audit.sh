@@ -7,9 +7,9 @@
 # the sysctl drop-in. They had been verified to survive a reboot, which is not
 # the same question. An upgrade would have taken them quietly.
 #
-# Reads the same scripts/installed-files.list the drift check reads, so a newly
-# installed file cannot be forgotten by one tool while the other still checks
-# it.
+# Reads the same scripts/installed-files.list the drift check reads and the
+# separate Zoro preservation inventory used by reinstall, so a newly installed
+# or boot-critical file cannot be forgotten by one tool while another checks it.
 #
 # Usage: surflare_upgrade_audit.sh [--remote HOST] [--mode rule|global]
 # Exit: 0 all paths covered, 1 missing paths, 2 incomplete check.
@@ -123,6 +123,13 @@ if ! sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' -e "s|@MODE@|$MODE|" \
 	echo "FATAL: cannot read a nonempty manifest from $LIST" >&2
 	exit 2
 fi
+ZORO_KEEP_LIST="$REPO/scripts/zoro-keep-paths.list"
+if [ ! -f "$ZORO_KEEP_LIST" ] ||
+	! sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$ZORO_KEEP_LIST" >"$TMP/zoro-keep" ||
+	[ ! -s "$TMP/zoro-keep" ]; then
+	echo "FATAL: cannot read a nonempty Zoro preservation inventory from $ZORO_KEEP_LIST" >&2
+	exit 2
+fi
 while IFS= read -r p || [ -n "$p" ]; do
 	remote_path=${p#*:}
 	remote_path=${remote_path%%:*}
@@ -134,6 +141,42 @@ while IFS= read -r p || [ -n "$p" ]; do
 		lost=$((lost + 1))
 	fi
 done < "$TMPLIST"
+while IFS= read -r remote_path || [ -n "$remote_path" ]; do
+	# Same entry rules install and reinstall enforce, so a typo cannot read
+	# as "kept" here and then fail installation.
+	case $remote_path in
+	/*) ;;
+	*)
+		echo "FATAL: Zoro inventory entry is not absolute: $remote_path" >&2
+		exit 2
+		;;
+	esac
+	case $remote_path in
+	*[!A-Za-z0-9._/-]*)
+		echo "FATAL: Zoro inventory entry has unsafe characters: $remote_path" >&2
+		exit 2
+		;;
+	esac
+	if covered "$remote_path"; then
+		printf '%-46s %s\n' "$remote_path" kept
+		kept=$((kept + 1))
+	else
+		printf '%-46s %s\n' "$remote_path" "WOULD-BE-LOST"
+		lost=$((lost + 1))
+	fi
+done <"$TMP/zoro-keep"
+
+# A kept directory can still contain a dangling bundle symlink. If S96 is
+# present, require it and the installed unit to resolve; an unregistered unit
+# is not silently promoted to a clean-boot claim by this retention audit.
+if grep -qF 'router/services/procd/zoro-xray:/etc/init.d/zoro-xray:755' "$LIST"; then
+	if "$@" -n "$REMOTE" 'test -L /etc/rc.d/S96zoro-xray' >/dev/null 2>&1; then
+		if ! "$@" -n "$REMOTE" 'test -e /etc/rc.d/S96zoro-xray && test -e /etc/init.d/zoro-xray' >/dev/null 2>&1; then
+			printf '%-46s %s\n' /etc/rc.d/S96zoro-xray MISSING
+			lost=$((lost + 1))
+		fi
+	fi
+fi
 
 if [ "$lost" -eq 0 ]; then
 	echo "RESULT: an upgrade would keep all $kept files"

@@ -32,7 +32,16 @@ Atomic bundle deployment, startup adoption, reactive authentication handling, in
 | `5` | Committed, but the keep rules miss one or more files (`MISSING`) | Not used |
 | `6` | Committed, but retention could not be verified (`UNKNOWN`) | Not used |
 
-Check for `INSTALL_STATUS=COMMITTED` before treating exit `0` as an installation. The script then reports `UPGRADE_RETENTION=PASS`, `MISSING` or `UNKNOWN`. The check uses the full manifest in the selected repository, even for a core install. It checks path coverage, not a simulated firmware upgrade.
+Check for `INSTALL_STATUS=COMMITTED` before treating exit `0` as an installation. The script then reports `UPGRADE_RETENTION=PASS`, `MISSING` or `UNKNOWN`. The check uses the full manifest and the Zoro preservation inventory
+(`scripts/zoro-keep-paths.list`) from the selected repository, even for a core
+install; a `--repo DIR`-style alternate tree must carry both files, or the audit
+exits 2 and the deploy reports retention as `UNKNOWN`. On a box installed before
+this inventory existed the audit exits 1 with those paths marked `WOULD-BE-LOST`,
+and the deploy that called it reports `MISSING` and exits 5, until the entries are
+added: run `scripts/surflare_reinstall_router.sh --no-restart`, which adds them and
+also creates the boot link. Editing `/etc/sysupgrade.conf` by hand satisfies the
+audit without creating `/etc/rc.d/S96zoro-xray`, so check that link exists; the
+audit verifies keep-rule coverage, never file existence. It checks path coverage, not a simulated firmware upgrade.
 
 For `5`, check the paths marked `WOULD-BE-LOST` against the router's keep rules. For `6`, first check that `surflare_upgrade_audit.sh` is executable next to the deployment script. Then check the connection and read permissions. A failed Secure Shell (SSH) transfer invalidates even a complete-looking list. Either `/etc/sysupgrade.conf` or the files in `/lib/upgrade/keep.d/` can supply the rules. Neither `5` nor `6` rolls back the installation.
 

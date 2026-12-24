@@ -91,12 +91,13 @@ for t in tests/test_*.sh; do
 	# 9>&- is not decoration: a test that leaves a background child (a curl
 	# against a blackhole address, a sleep) hands it the lock descriptor, and
 	# that child outlives the run and blocks every later one.
-	# 360 rather than 240: the proxy-log suite finishes in about 45 s idle and
-	# about 250 s with the machine busy, so 240 turned a passing tree into a
-	# hard failure whenever the host was loaded.
+	# 480 rather than 360: 360 had already replaced 240 for the proxy-log suite
+	# (about 45 s idle, about 250 s with the machine busy), and the DNS bypass
+	# injection suite now also runs the exit-check suite twice -- control and
+	# mutated arm -- which takes about 310 s idle and crossed 360 when loaded.
 	# timeout puts the test in its own process group, which is what lets
 	# on_signal reach the children a hung test left behind.
-	timeout -k 5 360 "$interp" "$t" >"$LOGS/$name.log" 2>&1 9>&- &
+	timeout -k 5 480 "$interp" "$t" >"$LOGS/$name.log" 2>&1 9>&- &
 	CURRENT=$!
 	wait "$CURRENT"
 	# Capture before any substitution: `printf ... "$(basename ...)" "$?"`

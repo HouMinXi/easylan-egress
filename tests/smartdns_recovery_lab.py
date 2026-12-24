@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-PROCD_SMARTDNS = ROOT / "router" / "services" / "procd" / "smartdns"
+SMARTDNS_INIT_FIXTURE = ROOT / "router" / "services" / "procd" / "smartdns"
 PROBE_SCRIPT = ROOT / "scripts" / "easylan_client_probe.py"
 WATCHDOG_PATH = ROOT / "surflare_watchdog.sh"
 
@@ -1381,9 +1381,12 @@ def _inner_orchestrator(args: argparse.Namespace) -> int:
     # Setup OpenWrt init scripts inside writable --tmpfs /etc and /var (/bin/uci and /lib/functions.sh come from overlay mounts)
     Path("/etc/init.d").mkdir(parents=True, exist_ok=True)
     Path("/var/run").mkdir(parents=True, exist_ok=True)
+    # Match OpenWrt's lock directory for managed recovery and nft batches.
+    # Unmanaged fixtures may never open it, but enrolled paths require it.
+    Path("/var/lock").mkdir(parents=True, exist_ok=True)
     Path("/etc/rc.common").write_text(RC_COMMON_SH, encoding="utf-8")
     Path("/etc/rc.common").chmod(0o755)
-    Path("/etc/init.d/smartdns").write_text((repo_dir / "router" / "services" / "procd" / "smartdns").read_text(encoding="utf-8"), encoding="utf-8")
+    Path("/etc/init.d/smartdns").write_text(SMARTDNS_INIT_FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
     Path("/etc/init.d/smartdns").chmod(0o755)
     Path("/etc/init.d/dnsmasq").write_text(DNSMASQ_INIT_SH, encoding="utf-8")
     Path("/etc/init.d/dnsmasq").chmod(0o755)
@@ -1530,6 +1533,7 @@ def _inner_orchestrator(args: argparse.Namespace) -> int:
             "SMARTDNS_PORT": "6053",
             "SMARTDNS_PROBE_DOMAIN": "health.smartdns.test",
             "SMARTDNS_INIT_SCRIPT": "/etc/init.d/smartdns",
+            "SMARTDNS_EXIT_HELPER": str(repo_dir / "router/lib/smartdns_exit.py"),
             "DNSMASQ_INIT_SCRIPT": "/etc/init.d/dnsmasq",
             "SMARTDNS_UCI_CONF": "/etc/config/smartdns",
             "SMARTDNS_CONF_DIR": "/etc/smartdns",
@@ -1566,7 +1570,8 @@ def _inner_orchestrator(args: argparse.Namespace) -> int:
             '_smartdns_manage_rc=0; _manage_smartdns OK || _smartdns_manage_rc=$?; '
             f'{retired_check}'
             'printf "plat=%s mode=%s sm=%s ret=%s p53=%s rc=%s misses=%s ep=%s exhausted=%s\\n" '
-            '"$PLATFORM" "$MODE" "${SESSION_MODE:-none}" "$ret_flag" "$p53_rc" "$_smartdns_manage_rc" "$_smartdns_misses" "$_smartdns_episode_attempts" "$_smartdns_budget_exhausted"',
+            '"$PLATFORM" "$MODE" "${SESSION_MODE:-none}" "$ret_flag" "$p53_rc" "$_smartdns_manage_rc" "$_smartdns_misses" "$_smartdns_episode_attempts" "$_smartdns_budget_exhausted"; '
+            'printf "manage_logs=\n%s\n" "$_logs"',
             env_base,
             umask_val=args.umask,
         )
@@ -2175,6 +2180,7 @@ _SMARTDNS_USED_DOMESTIC_FB=0
 SMARTDNS_PORT=6053
 SMARTDNS_PROBE_DOMAIN=example.com
 SMARTDNS_INIT_SCRIPT='{init_smartdns}'
+SMARTDNS_EXIT_HELPER='{ROOT / "router/lib/smartdns_exit.py"}'
 DNSMASQ_INIT_SCRIPT='{init_dnsmasq}'
 SMARTDNS_UCI_CONF='{uci}'
 SMARTDNS_CONF_DIR='{conf_dir}'
@@ -2245,6 +2251,52 @@ _run_observability_probes
                 pass
 
 
+def _make_unit_repo(path: Path, watchdog: Path, helper: Path) -> Path:
+    (path / "router/lib").mkdir(parents=True, exist_ok=True)
+    (path / "tests").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(watchdog, path / "surflare_watchdog.sh")
+    shutil.copy2(helper, path / "router/lib/smartdns_exit.py")
+    shutil.copy2(ROOT / "tests/test_smartdns_recovery.py", path / "tests/test_smartdns_recovery.py")
+    for required in (
+        path / "surflare_watchdog.sh",
+        path / "router/lib/smartdns_exit.py",
+        path / "tests/test_smartdns_recovery.py",
+    ):
+        if not required.is_file():
+            raise RuntimeError(f"unit fixture is incomplete: {required}")
+    return path
+
+
+def _run_unit_case(repo: Path, test_name: str) -> subprocess.CompletedProcess[str]:
+    # Real /proc and real signals are preserved, but only for processes created
+    # inside this namespace. /usr/local is disposable as the loader repair test
+    # writes there. Neither host SmartDNS nor host files can be touched.
+    argv = [
+        "/usr/bin/bwrap",
+        "--unshare-user", "--uid", "0", "--gid", "0", "--cap-add", "ALL",
+        "--unshare-pid", "--die-with-parent",
+        "--clearenv",
+        "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+        "--setenv", "HOME", "/tmp",
+        "--setenv", "LC_ALL", "C",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/etc", "/etc",
+        "--symlink", "usr/bin", "/bin",
+        "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/lib64", "/lib64",
+        "--symlink", "usr/sbin", "/sbin",
+        "--tmpfs", "/var",
+        "--tmpfs", "/tmp",
+        "--tmpfs", "/usr/local",
+        "--ro-bind", str(repo), "/repo",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "/usr/bin/python3", "-I", "-B", "/repo/tests/test_smartdns_recovery.py",
+        f"SmartDNSRecoveryTests.{test_name}",
+    ]
+    return subprocess.run(argv, capture_output=True, text=True, timeout=40)
+
+
 def run_bug_injections(out_dir: Path) -> dict[str, Any]:
     """Run all 26 fix-site bug injections against disposable copies of surflare_watchdog.sh."""
     base_src = WATCHDOG_PATH.read_text(encoding="utf-8")
@@ -2278,28 +2330,28 @@ def run_bug_injections(out_dir: Path) -> dict[str, Any]:
          "if true; then",
          "unit", "test_live_identities_separation_and_stat_edge_cases"),
         ("sr8", "Disable automatic config restore before retry",
-         "if _smartdns_config_ctl restore >/dev/null 2>&1; then",
-         "if false; then",
+         "_restore_detail=$(_smartdns_config_ctl restore 2>&1) || _restore_rc=$?",
+         "_restore_detail=disabled",
          "behav", ""),
         ("sr9", "Disable unloaded same-PID config overwrite guard",
          'if existing_meta.get("verified_proc") == proc_tokens and digest != existing_meta.get("digest"):',
          "if False:",
          "unit", "test_config_ctl_guards_corrupt_tar_umask0177_and_atomic_restore"),
         ("sr10", "Disable dnsmasq restart flush during SmartDNS recovery",
-         'if timeout -k 2 "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 9>&- 200>&-; then',
+         'if _smartdns_bounded_command "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 8>&- 9>&- 200>&-; then',
          "if true; then",
          "behav", ""),
         ("sr11", "Skip SmartDNS init start in _smartdns_bounce_and_flush",
-         'timeout -k 2 "$_init_to" "$_init_s" start </dev/null >/dev/null 2>&1 9>&- 200>&- || true',
+         '_smartdns_bounded_command "$_init_to" "$_init_s" start </dev/null >/dev/null 2>&1 8>&- 9>&- 200>&- || _restart_rc=$?',
          ":",
          "unit", "test_single_miss_absorbs_jitter_then_second_miss_recovers_and_closes_fds"),
         ("sr12", "Drop _manage_smartdns call from _run_observability_probes",
          '\t\t_manage_smartdns "$_vpn_health" || true',
          "\t\t:",
          "behav", ""),
-        ("sr13", "Skip answer-owner graph verification in _smartdns_probe",
-         "for _ in range(answers):",
-         "for _ in range(0):",
+        ("sr13", "Skip parsing of DNS answer records in the helper",
+         "addresses, aliases = {}, {}\n        for _ in range(answers):",
+         "addresses, aliases = {}, {}\n        for _ in range(0):",
          "unit", "test_answer_owners_must_resolve_the_queried_name"),
         ("sr14", "Drop SmartDNS budget-exhausted alert on final episode retry",
          '\t\t_smartdns_exhausted_alert "${_fault_reason}; attempt ${_smartdns_episode_attempts}/${_rec_max} failed (post_rc=${_post_rc})"',
@@ -2307,7 +2359,7 @@ def run_bug_injections(out_dir: Path) -> dict[str, Any]:
          "unit", "test_persistent_fault_caps_at_3_and_never_loops_even_across_windows"),
         ("sr15", "Drop dead dnsmasq restart in _run_observability_probes",
          '\t\t\tif [ -x "$_dnsmasq_s" ]; then\n'
-         '\t\t\t\ttimeout -k 2 "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 9>&- 200>&- || true\n'
+         '\t\t\t\t_smartdns_bounded_command "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 8>&- 9>&- 200>&- || true\n'
          '\t\t\tfi\n'
          '\t\t\tlog "dnsmasq was dead, restart attempted"',
          '\t\t\tlog "dnsmasq was dead, restart attempted"',
@@ -2316,9 +2368,9 @@ def run_bug_injections(out_dir: Path) -> dict[str, Any]:
          'if [ "$POST_RECONNECT_DNS_FLUSH" -eq 1 ] && [ "$PLATFORM" = "router" ]; then',
          "if false; then",
          "unit", "test_dead_dnsmasq_restart_and_post_reconnect_dns_flush_wiring"),
-        ("sr17", "Bypass domestic fallback when VPN tunnel is down or times out",
-         "LOCAL_FAIL | TCP_BLOCK | CN | PROXY_BROKEN | timeout)",
-         "NEVER_MATCH_TUNNEL_STATE)",
+        ("sr17", "Disable unmanaged domestic fallback when the VPN tunnel is down",
+         'case "$_vpn_health" in\n\tLOCAL_FAIL | TCP_BLOCK | CN | PROXY_BROKEN | timeout)\n\t\t_dom_fb="${SMARTDNS_DOMESTIC_PROBE_DOMAIN:-baidu.com}"',
+         'case "$_vpn_health" in\n\tNEVER_MATCH_TUNNEL_STATE)\n\t\t_dom_fb="${SMARTDNS_DOMESTIC_PROBE_DOMAIN:-baidu.com}"',
          "unit", "test_vpn_outage_skips_restart_when_domestic_anchor_resolves_and_defaults_baidu"),
         ("sr18", "Drop post-stop persistent cache purge before SmartDNS start",
          "\t_smartdns_purge_caches\n\t_ensure_smartdns_loader_fix",
@@ -2362,25 +2414,53 @@ def run_bug_injections(out_dir: Path) -> dict[str, Any]:
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
+        helper_path = ROOT / "router/lib/smartdns_exit.py"
+        base_repo = _make_unit_repo(td / "unit_base", WATCHDOG_PATH, helper_path)
+        unit_baselines: dict[str, int] = {}
         for inj_id, desc, target, repl, mode, test_name in specs:
-            cnt = base_src.count(target)
+            inj_src = helper_path.read_text(encoding="utf-8") if inj_id == "sr13" else base_src
+            cnt = inj_src.count(target)
             if cnt != 1:
-                raise RuntimeError(f"injection {inj_id} expected count=1, got {cnt}")
-            mut_p = td / f"watchdog_{inj_id}.sh"
-            mut_p.write_text(base_src.replace(target, repl, 1), encoding="utf-8")
+                raise RuntimeError(f"injection {inj_id} expected count=1, got {cnt}: {target[:80]!r}")
+            mut_p = td / f"smartdns_exit_{inj_id}.py" if inj_id == "sr13" else td / f"watchdog_{inj_id}.sh"
+            mut_p.write_text(inj_src.replace(target, repl, 1), encoding="utf-8")
             if mode == "unit":
-                env = dict(os.environ, SMARTDNS_WATCHDOG=str(mut_p))
-                res = subprocess.run(
-                    ["/usr/bin/python3", "-I", "-B", str(ROOT / "tests" / "test_smartdns_recovery.py"), f"SmartDNSRecoveryTests.{test_name}"],
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=25,
+                if test_name not in unit_baselines:
+                    baseline = _run_unit_case(base_repo, test_name)
+                    if baseline.returncode != 0:
+                        raise RuntimeError(
+                            f"injection {inj_id} baseline failed: {test_name}: "
+                            f"{(baseline.stdout + baseline.stderr)[-800:]}"
+                        )
+                    unit_baselines[test_name] = baseline.returncode
+                mut_repo = _make_unit_repo(
+                    td / f"unit_{inj_id}",
+                    WATCHDOG_PATH if inj_id == "sr13" else mut_p,
+                    mut_p if inj_id == "sr13" else helper_path,
                 )
-                killed = res.returncode != 0
+                res = _run_unit_case(mut_repo, test_name)
+                combined = (res.stdout + res.stderr).strip()
+                killed = (
+                    res.returncode != 0
+                    and re.search(r"FAILED \(failures=[1-9][0-9]*\)", combined) is not None
+                    and re.search(r"FAILED \(.*errors=[1-9][0-9]*", combined) is None
+                )
+                mutation_evidence = {
+                    "baseline_rc": unit_baselines[test_name],
+                    "mutant_rc": res.returncode,
+                    "mutant_tail": combined[-1000:],
+                }
             else:
-                killed = not _probe_restore_and_dnsmasq_behavior(mut_p)
-            rows.append({"id": inj_id, "desc": desc, "count": cnt, "killed": killed})
+                probe_ok = _probe_restore_and_dnsmasq_behavior(mut_p)
+                killed = not probe_ok
+                mutation_evidence = {"behavior_probe_ok": probe_ok}
+            rows.append({
+                "id": inj_id,
+                "desc": desc,
+                "count": cnt,
+                "killed": killed,
+                "evidence": mutation_evidence,
+            })
             if not killed:
                 raise AssertionError(f"bug injection survived: {inj_id} ({desc})")
 
@@ -2431,12 +2511,18 @@ def run_bwrap_lab(args: argparse.Namespace) -> dict[str, Any]:
     (overlay_lib / "functions.sh").write_text(LIB_FUNCTIONS_SH, encoding="utf-8")
 
     out_json = out_dir / f"lab-report-umask-{args.umask:03o}.json"
+    inner_token = os.urandom(16).hex()
     bwrap_cmd = [
         "/usr/bin/bwrap",
         "--unshare-user", "--uid", "0", "--gid", "0",
         "--cap-add", "ALL",
         "--unshare-net", "--unshare-pid",
         "--die-with-parent",
+        "--clearenv",
+        "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+        "--setenv", "HOME", "/tmp",
+        "--setenv", "LC_ALL", "C",
+        "--setenv", "SMARTDNS_RECOVERY_INNER_TOKEN", inner_token,
         "--ro-bind", "/usr", "/usr",
         "--ro-bind", "/usr/bin", "/host_usr_bin",
         "--ro-bind", "/usr/lib", "/host_usr_lib",
@@ -2456,6 +2542,7 @@ def run_bwrap_lab(args: argparse.Namespace) -> dict[str, Any]:
         "--dev", "/dev",
         "/usr/bin/python3", "-I", "-B", f"/repo/tests/{Path(__file__).name}",
         "--inner",
+        "--inner-token", inner_token,
         "--xray-bin", "/xray_bin",
         "--smartdns-bin", "/c_smartdns_bin",
         "--out-dir", "/tmp/out",
@@ -2485,8 +2572,9 @@ def main() -> int:
     p.add_argument("--lab", action="store_true")
     p.add_argument("--injections", action="store_true")
     p.add_argument("--inner", action="store_true")
+    p.add_argument("--inner-token", default="")
     p.add_argument("--witness", action="store_true")
-    p.add_argument("--xray-bin", default="xray")
+    p.add_argument("--xray-bin", default=shutil.which("xray") or "xray")
     p.add_argument("--smartdns-bin", default="")
     p.add_argument("--consumer-dir", default="")
     p.add_argument("--session-mode", default="")
@@ -2499,6 +2587,8 @@ def main() -> int:
         run_witness_server(Path(args.out_dir))
         return 0
     if args.inner:
+        if not args.inner_token or os.environ.get("SMARTDNS_RECOVERY_INNER_TOKEN") != args.inner_token:
+            raise RuntimeError("--inner is only valid inside the lab's bubblewrap sandbox")
         return _inner_orchestrator(args)
 
     out_dir = Path(args.out_dir)

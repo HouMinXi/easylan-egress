@@ -32,11 +32,32 @@ done
 REPO=${DEPLOY_REPO:-$(cd "$(dirname "$0")/.." && pwd)} || exit 2
 LIST="$REPO/scripts/installed-files.list"
 [ -f "$LIST" ] || { echo "FATAL: $LIST missing" >&2; exit 2; }
+# Validate MODE before sed interpolates it into s|@MODE@|$MODE|: sed's `e` flag
+# would otherwise execute a shell command during substitution.
+case "${MODE:-}" in
+rule | global) ;;
+*)
+	echo "FATAL: --mode must be rule or global" >&2
+	exit 2
+	;;
+esac
 pairs=$(grep -v "^#" "$LIST" | grep -v "^$" | sed "s|@MODE@|$MODE|")
-
 remotes=""
 while IFS= read -r p; do
 	remote_path=${p#*:}
+	case ${remote_path%%:*} in
+	/*) ;;
+	*)
+		echo "FATAL: manifest path is not absolute: ${remote_path%%:*}" >&2
+		exit 2
+		;;
+	esac
+	case ${remote_path%%:*} in
+	*[!A-Za-z0-9._/-]*)
+		echo "FATAL: manifest path has unsafe characters: ${remote_path%%:*}" >&2
+		exit 2
+		;;
+	esac
 	remotes="$remotes ${remote_path%%:*}"
 done <<EOF
 $pairs

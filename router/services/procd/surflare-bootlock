@@ -310,7 +310,13 @@ boot() {
 	fi
 	# Create and tighten the file before it is used: chmod after the redirect
 	# would leave the first copy world-readable.
-	if ! : >>"$lock" 2>/dev/null; then
+	if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+		logger -t surflare-bootlock "ERROR: boot policy lock path is not a regular file"
+		return 1
+	fi
+	# ':' is a special builtin, so a failed redirection on it ends ash before
+	# the if-branch runs. Probe with 'true' so the error can be reported.
+	if ! true 2>/dev/null >>"$lock"; then
 		logger -t surflare-bootlock "ERROR: cannot open the boot policy lock file"
 		return 1
 	fi
