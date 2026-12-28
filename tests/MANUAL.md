@@ -4,7 +4,7 @@
 and this file is the reason it is not an oversight: a harness nobody runs looks
 like coverage until someone asks which assertion it protects.
 
-Three entries qualify, all because they cannot run unattended on a laptop:
+These three checks need a router or a specific checkout. The isolated proxy tests below need a separate host setup.
 
 | File | Why it is manual | How to run it |
 |---|---|---|
@@ -36,6 +36,14 @@ counterfactual). The rest of `range_writer_lab.py` goes through
 Three files carry the `test_` prefix but are Python, so the suite never picks them up
 and the isolation check skips them: `test_bridge_dedup.py`, `test_probe_relays.py` and
 `test_ripe_fetch_wait.py`. They are listed here so they are not mistaken for coverage.
+
+## Local proxy admission
+
+The default suite runs `test_diversion.py` and `test_health_rounds.py` through their shell wrappers.
+It does not run `xray_outlets.py`. That lab needs a trusted Xray binary and private network namespaces.
+
+Follow the [isolated verification instructions](../docs/zoro-and-sessionless.md#isolated-verification) on a disposable test host.
+Use `tests/run_xray_outlets.py` from the repository root. Do not start the test module directly.
 
 ## DNS native mutation adapter
 
