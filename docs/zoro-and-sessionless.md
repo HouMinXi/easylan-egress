@@ -191,6 +191,178 @@ For versioned bundle installations, the watchdog launches the helper from its pi
 
 Exit `0` with `dns_transition=verified`, `protection=retained`, and `scope=dns-only` confirms this phase only. Exit `69` means the kernel write may have committed; preserve the clearance and journal, restore any changed prerequisite, and use `reconcile` with that same clearance instead of repeating the write. A prerequisite refusal returns nonzero without claiming completion; the shell wrapper can also refuse before the helper starts. A reverse cutover requires fresh direction-bound clearance. Guard removal and final forwarding/resolver checks belong to the separate whole-router migration.
 
+## Local proxy admission
+
+These requirements apply to the proposed dual-exit router in rule mode.
+They do not change the installed services or enable a migration.
+
+Each account uses one authenticated entry for login, refresh, retries and reconnects.
+A client must refuse a missing binding. It must not use another account or the default route.
+Only an enrolled workload without an account can change exits automatically.
+
+The router must apply one decision to each native port and its independent proxy port.
+Check the client address before local acceptance. Reject an anonymous request and credentials for a different entry.
+Keep the independent process alive when one exit fails.
+
+- Ordinary loss: refuse new connections. Let active streams finish on the same route. Do not reuse idle connections.
+  Apply this rule to local faults and uncertain health after admission. Do not reopen a previously closed path.
+- Wrong exit identity: refuse both directions of existing and new connections for that exit.
+  Keep other verified routes usable. Remove affected connections from the client pool.
+- Expired evidence for one independent entry: close only that entry if the exit still qualifies.
+- Global closure: refuse all managed entries and the residential entry. Keep the separate management path available.
+
+For identity recovery, require two consecutive fresh observations of the expected address.
+On the second observation, verify protection, listener ownership and service readiness.
+Require current confirmation from the pool owner and check that no affected data socket remains.
+Keep admission closed throughout the check. A failed check restarts the count.
+
+Only a release callback that returns `True` confirms recovery. Every other result consumes both observations.
+
+If failures overlap, enforce both sets of refusals before you release any of them.
+Use a new authenticated connection on the original route. Never replay a request with an unknown outcome.
+
+### Health decisions
+
+The [health component](../router/lib/health_rounds.py) separates family observations from the decision for the whole exit.
+After a restart, keep each quarantine and its scope. Set other families to `INITIALIZING`.
+Discard previous counts. Keep the local fault flag and open incidents.
+
+Use one confirmation threshold from the validated profile for the whole sequence.
+
+Pass one fresh, authenticated and classified result per round to `FamilyHealth.advance`.
+The caller must reject duplicates and stale results. Supply an inconclusive result for a missing round.
+A failed or unknown local check takes precedence and sets the local fault flag.
+A local fault or inconclusive result resets both counts. Neither confirms an exit failure.
+
+- Cold start, confirmed loss or quarantine: require two consecutive good rounds and verified protection on the second.
+  For quarantine of the whole exit, also verify the service and its listeners before release.
+- Short failure after committed health: one good round restores health only during uninterrupted suspicion.
+  An interruption during suspicion returns the family to `INITIALIZING`.
+- During suspicion, refuse new account connections. Existing workload assignments can still apply without a local fault.
+  If the diversion target fails, refuse both diverted workloads and services fixed to that target.
+  After recovery use that target for both. Do not switch back automatically.
+
+Use the proposed object only after the policy commit succeeds. Otherwise keep the previous object.
+Store only the four fields from `record()` in each family record. Keep the suspicion history in memory.
+
+For Zoro, use the family proposal and its `opening_scope`. The caller must also check the independent entry.
+For DMIT, never publish two separate family results. Use one `DmitHealth` proposal.
+
+#### DMIT recovery
+
+Supply the committed IPv4 and IPv6 objects and a `frozenset` of open DMIT incident scopes.
+Valid scopes are `ipv4` for primary loss, `exit` for identity quarantine and `family:ipv6` for a secondary mismatch.
+Call `restart()` on restored records before use. Retain the whole object between successful commits in one process.
+
+Call `advance` once per controller interval with both results and one local check.
+Use consecutive positive interval numbers below `2**53`. Reject observations from a different boot before this call.
+
+An old or duplicate interval returns `None`. A gap breaks both streaks. An omitted result means `inconclusive`.
+Invalid pairs or classifications raise `ValueError`. Keep admission closed on invalid input.
+
+Pass the independent entry result as `alias` and its final check as `at_publish`.
+Use `match`, `identity_mismatch` or `unavailable`. A verified mismatch at either check overrides a local fault.
+
+A verified primary mismatch or independent mismatch immediately closes both families. Keep the independent process alive.
+Absence of proof alone closes only the independent entry. It cannot count as a primary success.
+
+Before a protective start, verify refusal in both directions. Refuse SmartDNS traffic on the shared listener throughout exit quarantine.
+Permit only authorized probes there. Verify service and socket ownership before probes and release.
+
+A listener alone cannot authorize traffic. Pass `protected=True` only after all checks, including retirement of prior transports.
+
+Require two fresh IPv4 successes. On the second, require protection and `service_ready=True`.
+After an independent conflict or restart under exit quarantine, require fresh independent matches in both intervals and at release.
+Restore IPv6 at the same time only if it succeeds in both intervals too.
+
+Otherwise restore only IPv4 and keep IPv6 in family quarantine. Retain at most one current IPv6 success.
+Require two consecutive IPv6 successes and protection to clear that restriction. Keep dual-family pins closed until both families qualify.
+Never change the assigned exit or use a direct fallback.
+
+Use only the aggregate `openings` and `recoveries` tuples. Commit both family records, the local flag and incident changes together.
+An inherited IPv6 restriction creates no incident. A later IPv6 mismatch opens one unless it already exists.
+
+Keep a previous IPv6 incident open until IPv6 recovers. Discard failed proposals and their events. Retain refusal on failure.
+The caller owns immediate refusal, evidence checks, service control, persistence and alert delivery. The component performs none of these operations.
+
+### Local controller boundary
+
+The [admission worker](../router/lib/local_outlets.py) consumes a validated policy under the controller lock.
+It does not run as a service. Call `close` before the first decision and after a failed write.
+This arms the independent guard before the main write. Only the caller can remove that guard after verified recovery.
+Check the committed rules, including their order, after each write.
+
+Supply both approved pin identifiers with the native ports. Reject unassigned ports in the reserved range.
+
+An unknown write result requires the independent guard and a new closed check. Never retry an uncertain release.
+
+The caller authenticates the pool owner and the final receiver. A challenge alone cannot authenticate either one.
+Use fresh listener identities that include the controller, service and configuration generations.
+Require the exact port set and a new confirmation on each release attempt.
+
+Invalidate the entry on reload, address change or evidence loss. Reconcile immediately and at each expiry.
+Expire each independent result after two qualified probe intervals, measured locally from the challenge.
+
+Call `reconcile(model, dmit=round_result)` even when the policy needs no write.
+Pass the live `DmitHealth` result with the matching family records and local fault flag.
+Keep the same object for a listener refresh in that interval. Never copy the result into the policy.
+The caller must check the boot, owner and generation before each call.
+
+A missing round, an older round or a second object for the same interval cannot authorize the independent entry.
+The worker revokes its current and pending proofs. A disagreement with the current family records closes all local entries.
+
+After revocation, require a newer round and a fresh listener confirmation. A match alone cannot open a port.
+Use a new worker after a controller restart. Never reset the sequence on an existing worker.
+
+The caller must enforce the same deadline during publication. A later check cannot prevent traffic during a delayed write.
+The controller passes `deadlines` to the publisher as pairs of port and absolute local monotonic time in milliseconds.
+This includes each independent entry that stays open. Never start a new interval when the write completes.
+
+Before you expose an entry, verify independent expiry protection for both directions through the whole write.
+An expired entry must refuse traffic even when the writer stalls. Return `True` only after verified readback within the deadline.
+Do not activate this component without the full policy writer, authenticated adapters and an independent guard.
+
+### Isolated verification
+
+Use synthetic identities, independent proxy processes and private receivers.
+Verify the destination and observed source of each marker, not just the local port.
+Establish separate streams for each direction. Exchange data before quarantine.
+Test the client first on one stream and the proxy first on the other.
+
+Require zero new payload at the opposite endpoint and a reset or end of stream at the sender.
+A timeout alone proves neither refusal nor retirement.
+Test each direction with a silent connection. After the temporary filter stops, verify delivery of the original byte.
+
+The private expiry tests use temporary kernel rules before publication.
+Check new connections and both directions while the writer waits.
+Keep one entry open while another reopens. Require refusal by each deadline.
+When the first entry expires, the second must still carry data.
+
+The tests simulate the initial age of each result. The other test adapters simulate the deadlines.
+This does not install an expiry mechanism on the router.
+
+Keep a third connection silent until recovery. Its previous session must not resume.
+Verify that a healthy sibling stream still carries data. Test the emergency guard with the main table still open.
+
+Repeat with only the return filter absent in a private copy.
+The proxy-first case must detect the delivered byte. Restore the filter and repeat the test.
+
+Run [the private launcher](../tests/run_xray_outlets.py) on a disposable Linux test host.
+It needs a system Python with namespace support, Bubblewrap, Xray, nftables and the iproute2 tools.
+Use the unified control group hierarchy (`cgroup v2`). Bind the test and limit its quota to one processor.
+Limit memory to two gibibytes and the task count to 64. Disable swap for this group.
+
+Run as an ordinary user with this command. Replace the example path with a trusted Xray executable.
+
+```sh
+timeout -k 5s 60s python3 -IBS tests/run_xray_outlets.py /path/to/xray
+```
+
+The launcher requires private namespaces, an empty firewall and no default route before it creates a test network.
+It uses the system libraries in `/usr/lib64`. The two tunnel entries use local stand-ins.
+A local receiver test cannot qualify client selection, public addresses, field timing or the installed router image.
+Do not run fault tests on a production network.
+
 ## Related Documentation
 
 - [Main Repository README](../README.md)
