@@ -219,6 +219,7 @@ class OutletController:
         self.denied = None
         self.pending = {}
         self.verified = {}
+        self._published = {}
         self.interval = None
         self._dmit_round = None
         self._dmit_matched = False
@@ -229,6 +230,7 @@ class OutletController:
             raise ValueError('not an independent entry')
         self.pending.pop(port, None)
         self.verified.pop(port, None)
+        self._published.pop(port, None)
         if port == _MANAGED['dmit']:
             self._dmit_matched = False
 
@@ -243,6 +245,14 @@ class OutletController:
         self.pending[port] = (token, stamp, self.clock())
         return token
 
+    def _cutoff(self, deadline):
+        # A publisher with relative timers reserves time for insertion and
+        # kernel rounding. Other publishers enforce the exact deadline.
+        reserve = getattr(self.publish, 'reserve_ms', 0)
+        if type(reserve) is not int or reserve < 0:
+            raise ValueError('invalid publisher reserve')
+        return deadline - reserve
+
     def _current(self, port, proof):
         _, stamp, start = proof
         try:
@@ -250,7 +260,7 @@ class OutletController:
         except OSError:
             return False
         return (self.interval is not None and type(current) is bytes and current == stamp
-                and 0 <= self.clock() - start < 2 * self.interval)
+                and start <= self.clock() < self._cutoff(start + 2 * self.interval))
 
     def confirm(self, port, token):
         """Consume a positive result only after owner and destination verification.
@@ -282,8 +292,10 @@ class OutletController:
         deadlines = tuple((port, self.verified[port][2] + 2 * self.interval)
                           for port in _ALIASES.values() if port not in denied)
         try:
+            grants = {port: (self.verified[port][1], self._cutoff(end)) for port, end in deadlines}
             if self.publish(rules, deadlines=deadlines) is not True:
                 raise PermissionError('publication not verified')
+            self._published = grants
         except Exception:
             self._protect()
             raise
@@ -372,6 +384,21 @@ class OutletController:
         held = {p for name, p in self.policy.entries if name in loss and p in self.denied}
         return denied.union(held), loss
 
+    def _hold_interrupted(self):
+        # A new confirmation can replace the last proof before reconcile sees
+        # a gap. A silent connection still belongs to the previous opening.
+        now = self.clock()
+        for port in _ALIASES.values():
+            if port in self.denied:
+                continue
+            grant = self._published.get(port)
+            proof = self.verified.get(port)
+            if grant and proof and grant[0] == proof[1] and now < grant[1]:
+                continue
+            self.denied = self.denied.union((port,))
+            if port == _MANAGED['dmit']:
+                self._dmit_matched = False
+
     def _check_dmit(self, state, dmit):
         # A listener refresh can reuse the same live round, but not a different
         # proposal for that interval or an old result with identical store bytes.
@@ -399,6 +426,7 @@ class OutletController:
         if self.denied is None:
             raise PermissionError('closed acquisition required')
         try:
+            self._hold_interrupted()
             self._check_dmit(model['exit_state']['dmit'], dmit)
             target, loss = self._decide(model)
         except (KeyError, TypeError, ValueError):

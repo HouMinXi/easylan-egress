@@ -63,7 +63,8 @@ def launch(xray):
                  '--ro-bind', str(Path(sys.executable).resolve()), '/usr/bin/python3'])
     hashes = {}
     for path in ('tests/run_xray_outlets.py', 'tests/xray_outlets.py',
-                 'router/lib/local_outlets.py', 'router/lib/health_rounds.py'):
+                 'router/lib/local_outlets.py', 'router/lib/health_rounds.py',
+                 'router/lib/outlet_writer.py'):
         f = root / path
         info = f.lstat()
         require(f.resolve() == f and stat.S_ISREG(info.st_mode) and info.st_nlink == 1, path)
