@@ -29,7 +29,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def launch(xray):
+def launch(xray, *, primaries=False):
     require(os.geteuid() != 0 and sys.flags.isolated and __debug__, 'unprivileged python -I')
     require(hasattr(os, 'setns') and hasattr(os, 'unshare'), 'Python namespace support')
     require(len(os.sched_getaffinity(0)) == 1, 'bind to one CPU')
@@ -62,9 +62,12 @@ def launch(xray):
     argv.extend(['--ro-bind', str(xray), '/usr/bin/xray',
                  '--ro-bind', str(Path(sys.executable).resolve()), '/usr/bin/python3'])
     hashes = {}
-    for path in ('tests/run_xray_outlets.py', 'tests/xray_outlets.py',
-                 'router/lib/local_outlets.py', 'router/lib/health_rounds.py',
-                 'router/lib/outlet_writer.py'):
+    files = ['tests/run_xray_outlets.py', 'tests/xray_outlets.py', 'router/lib/local_outlets.py']
+    if primaries:
+        files.extend(['tests/xray_primaries.py', 'router/lib/primary_listeners.py'])
+    else:
+        files.extend(['router/lib/health_rounds.py', 'router/lib/outlet_writer.py'])
+    for path in files:
         f = root / path
         info = f.lstat()
         require(f.resolve() == f and stat.S_ISREG(info.st_mode) and info.st_nlink == 1, path)
@@ -119,14 +122,17 @@ def inside(parent, hashes, version):
                           env_keys=sorted(os.environ), sources=hashes, xray=version,
                           version=check('xray', 'version').splitlines()[0],
                           nft=check('nft', '--version').strip())), flush=True)
-    sys.argv = ['/lab/xray_outlets.py', '-v']
+    suite = 'xray_primaries.py' if 'xray_primaries.py' in hashes else 'xray_outlets.py'
+    sys.argv = ['/lab/' + suite, '-v']
     runpy.run_path(sys.argv[0], run_name='__main__', init_globals={'private_ns': actual})
 
 
 if __name__ == '__main__':
     if len(sys.argv) == 2:
         launch(Path(sys.argv[1]))
+    elif len(sys.argv) == 3 and sys.argv[1] == '--primaries':
+        launch(Path(sys.argv[2]), primaries=True)
     elif len(sys.argv) == 5 and sys.argv[1] == '--inside':
         inside(json.loads(sys.argv[2]), json.loads(sys.argv[3]), sys.argv[4])
     else:
-        raise SystemExit('usage: python3 -IBS tests/run_xray_outlets.py /path/to/xray')
+        raise SystemExit('usage: python3 -IBS tests/run_xray_outlets.py [--primaries] /path/to/xray')
