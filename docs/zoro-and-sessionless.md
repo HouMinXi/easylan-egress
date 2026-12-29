@@ -322,6 +322,33 @@ Before you expose an entry, verify independent expiry protection for both direct
 An expired entry must refuse traffic even when the writer stalls. Return `True` only after verified readback within the deadline.
 Do not activate this component without the full policy writer, authenticated adapters and an independent guard.
 
+#### Independent entry expiry
+
+The [proxy owner](../router/lib/outlet_writer.py) adds a refusal check for the three independent entries in router rule mode.
+It does not grant access. The main policy still controls admission. Neither laptop mode nor router global mode uses this worker.
+
+1. Hold the controller lock and call `close` with the main publisher. Keep the independent guard active.
+2. Create one `OutletWriter` with that publisher, the same policy and the same monotonic clock.
+   Its `nft` adapter must raise on failure or an unknown result. Bound each call outside the event loop.
+3. Call `start()` once. The proxy owner creates a closed `inet proxy_egress_expiry` table. Never adopt an existing table.
+   Only the proxy owner writes that table. Keep it separate from all policy and emergency batches.
+4. Set the admission worker's `publish` to the writer itself. Serialize all changes. Verify both tables before guard removal.
+
+The writer reserves 300 milliseconds for a new timer. Refresh results before that margin.
+It subtracts 250 milliseconds from the remaining lifetime and starts each timer without a rule reference.
+It rejects an insertion that takes 200 milliseconds or more. The other 50 milliseconds cover kernel timer rounding.
+Qualify that bound and the timer format on the target kernel before use.
+
+The writer verifies the new timers before it switches both directions in one transaction.
+An unchanged deadline keeps its original timer. A renewal requires a live old timer.
+
+After a gap or an owner change, close the affected entry. Retire its old connections before release.
+For DMIT, require a newer live round too. Healthy entries keep their own deadlines.
+
+Verify the rules after the switch and again after the main write. Check the time after the last reply.
+On uncertainty, keep the guard active and discard the writer. Repeat closed acquisition before use.
+The service owner must remove any old expiry table under verified protection before a new start.
+
 ### Isolated verification
 
 Use synthetic identities, independent proxy processes and private receivers.
@@ -333,7 +360,7 @@ Require zero new payload at the opposite endpoint and a reset or end of stream a
 A timeout alone proves neither refusal nor retirement.
 Test each direction with a silent connection. After the temporary filter stops, verify delivery of the original byte.
 
-The private expiry tests use temporary kernel rules before publication.
+The private expiry tests use the proxy owner with real kernel timers.
 Check new connections and both directions while the writer waits.
 Keep one entry open while another reopens. Require refusal by each deadline.
 When the first entry expires, the second must still carry data.

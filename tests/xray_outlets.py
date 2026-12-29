@@ -683,38 +683,316 @@ class Outlets(unittest.TestCase):
             with self.assertRaises(ConnectionRefusedError):
                 self.dial(stack, 18082)
 
-    def protect_window(self, port, deadline, now):
-        # One private timer per entry. A second release must not update
-        # the first entry's timeout or replace its active rules.
-        self.assertEqual(namespaces(), globals()['private_ns'])
-        self.assertIn(port, self.read_denied())
-        ttl = deadline - now() - 250
-        self.assertGreater(ttl, 0, 'insufficient time to qualify release')
-        name = f'lab_expiry_{port}'
-        self.assertNotIn(f'table inet {name}', command('nft', 'list', 'tables').splitlines())
-        self.addCleanup(command, 'nft', 'destroy', 'table', 'inet', name)
-        command('nft', '-f', '-', data=f'''table inet {name} {{
-            set live {{ type inet_service; flags timeout; elements = {{ {port} timeout {ttl}ms }}; }}
-            chain ingress {{ type filter hook input priority -7; policy accept;
-                iifname "br-lan" ip daddr {LAN} tcp dport {port} tcp dport != @live reject with tcp reset
-            }}
-            chain egress {{ type filter hook output priority -7; policy accept;
-                oifname "br-lan" ip saddr {LAN} ip daddr {CLIENT} tcp sport {port} tcp sport != @live tcp flags & rst == 0 reject with tcp reset
-            }}
-        }}
-        ''')
-        table = json.loads(command('nft', '-j', 'list', 'table', 'inet', name))['nftables']
-        live, = [item['set'] for item in table if 'set' in item]
-        self.assertEqual((live['name'], live['type'], live['flags']),
-                         ('live', 'inet_service', ['timeout']))
-        element, = live['elem']
-        self.assertEqual(element['elem']['val'], port)
-        self.assertEqual([(v['chain']['hook'], v['chain']['prio']) for v in table if 'chain' in v],
-                         [('input', -7), ('output', -7)])
-        self.assertEqual([v['rule']['chain'] for v in table if 'rule' in v], ['ingress', 'egress'])
-        # nft JSON can round sub-second lifetimes to zero. Packet checks below
-        # prove the two different states, not the displayed countdown.
-        self.assertLess(now() + ttl + 50, deadline, 'expiry installation too slow')
+    def timed_writer(self, controller):
+        self.addCleanup(command, 'nft', 'destroy', 'table', 'inet', 'proxy_egress_expiry')
+        owner = OutletWriter(self.policy, nft=command, publish=self.publish, clock=controller.clock)
+        controller.close()
+        owner.start()
+        controller.publish = owner
+        return owner
+
+    def test_owner_incomplete_commit(self):
+        controller = self.controller()
+        owner = self.timed_writer(controller)
+        store = self.model()
+        self.reconcile(controller, store)
+        self.assertTrue(controller.confirm(18083, controller.challenge(18083)))
+        touched = []
+
+        def incomplete(*args, data=None):
+            result = command(*args, data=data)
+            if data and 'flush chain' in data:
+                command('nft', 'flush', 'chain', 'inet', 'proxy_egress_expiry', 'egress')
+                touched.append('reply missing')
+            return result
+
+        owner.nft = incomplete
+        with self.assertRaises(PermissionError, msg='accepted a missing reply rule'):
+            controller.reconcile(store)
+        self.assertEqual(touched, ['reply missing'])
+        self.assertIn(18083, self.read_denied(), 'published before owner readback')
+        self.assertIsNone(controller.denied)
+        with self.assertRaises(PermissionError, msg='uncertain owner reused'):
+            owner([], deadlines=())
+
+    def test_unverified_stage(self):
+        controller = self.controller()
+        owner = self.timed_writer(controller)
+        store = self.model()
+        self.reconcile(controller, store)
+        self.assertTrue(controller.confirm(18081, controller.challenge(18081)))
+        changed = []
+
+        def permanent(*args, data=None):
+            if data and 'create set' in data:
+                start = data.index('18081 timeout ')
+                data = data[:start] + '18081' + data[data.index('ms', start) + 2:]
+                changed.append('permanent')
+            return command(*args, data=data)
+
+        owner.nft = permanent
+        with self.assertRaises(PermissionError, msg='accepted permanent membership'):
+            controller.reconcile(store)
+        self.assertEqual(changed, ['permanent'])
+        self.assertIn(18081, self.read_denied())
+        self.assertNotIn('@lease_', command('nft', 'list', 'chain', 'inet',
+                                           'proxy_egress_expiry', 'ingress'))
+
+    def test_owner_readback_after_policy(self):
+        controller = self.controller()
+        owner = self.timed_writer(controller)
+        store = self.model()
+        self.reconcile(controller, store)
+        self.assertTrue(controller.confirm(18081, controller.challenge(18081)))
+        committed = []
+
+        def lose_hook(rules, *, deadlines):
+            result = self.publish(rules, deadlines=deadlines)
+            if deadlines:
+                command('nft', 'flush', 'chain', 'inet', 'proxy_egress_expiry', 'ingress')
+                committed.append(self.read_denied())
+            return result
+
+        owner.publish = lose_hook
+        with self.assertRaises(PermissionError, msg='lost owner gate after publication'):
+            controller.reconcile(store)
+        self.assertEqual(len(committed), 1)
+        self.assertNotIn(18081, committed[0])
+        self.assertIsNone(controller.denied)
+        with ExitStack() as stack:
+            with self.assertRaises(ConnectionRefusedError, msg='no guard on unknown write'):
+                self.dial(stack, 18081)
+            self.stream(stack, 18084, 'shanghai')
+
+    def test_delayed_timer_insertion(self):
+        controller = self.controller()
+        owner = self.timed_writer(controller)
+        store = self.model()
+        self.reconcile(controller, store)
+        self.assertTrue(controller.confirm(18081, controller.challenge(18081)))
+        seen = []
+
+        def delay(*args, data=None):
+            if data and 'create set' in data:
+                select.select([], [], [], 0.35)
+                seen.append('stage')
+            return command(*args, data=data)
+
+        owner.nft = delay
+        with self.assertRaises(PermissionError, msg='accepted delayed insertion'):
+            controller.reconcile(store)
+        self.assertEqual(seen, ['stage'])
+        self.assertIn(18081, self.read_denied())
+        self.assertNotIn('@lease_', command('nft', 'list', 'chain', 'inet',
+                                           'proxy_egress_expiry', 'ingress'))
+        with ExitStack() as stack:
+            with self.assertRaises(ConnectionRefusedError):
+                self.dial(stack, 18081)
+
+    def test_delayed_final_read(self):
+        # Freeze only the reply, not the clock or the kernel timer.
+        controller = self.controller()
+        owner = self.timed_writer(controller)
+        store = self.model()
+        self.reconcile(controller, store)
+        until = controller.clock() + 1500
+        deadlines = ((18083, until),)
+        published = []
+        received = []
+
+        def commit(rules, *, deadlines):
+            result = self.publish(rules, deadlines=deadlines)
+            published.append(True)
+            return result
+
+        def delay(*args, data=None):
+            result = command(*args, data=data)
+            if published and data is None:
+                received.append(controller.clock())
+                select.select([], [], [], max(0, until + 30 - controller.clock()) / 1000)
+            return result
+
+        owner.nft = delay
+        owner.publish = commit
+        rules = self.policy.render({18081, 18082}, frozenset())
+        with self.assertRaises(PermissionError, msg='accepted delayed final readback'):
+            owner(rules, deadlines=deadlines)
+        self.assertEqual(len(received), 1)
+        self.assertLess(received[0], until)
+        self.assertGreaterEqual(controller.clock(), until)
+        with ExitStack() as stack:
+            with self.assertRaises(ConnectionRefusedError):
+                self.dial(stack, 18083)
+            self.stream(stack, 17901, 'zoro')
+
+    def test_timer_renewal(self):
+        controller = self.controller()
+        self.timed_writer(controller)
+        state = self.matched_dmit()
+        store = self.project(state)
+        self.reconcile(controller, store)
+        for port in ALIASES.values():
+            self.assertTrue(controller.confirm(port, controller.challenge(port)))
+        controller.reconcile(store, dmit=state)
+        with ExitStack() as stack:
+            client, peer = self.stream(stack, 18082, 'dmit')
+            home, other = self.stream(stack, 18083, 'home')
+            self.assertTrue(controller.confirm(18082, controller.challenge(18082)))
+            controller.reconcile(store, dmit=state)
+            peer.sendall(b'R')
+            self.assertEqual(exact(client, 1), b'R')
+            controller.invalidate(18082)
+            controller.reconcile(store, dmit=state)
+            self.check_refused_payload(client, peer, 'renewal survived revocation')
+            with self.assertRaises(ConnectionRefusedError):
+                self.dial(stack, 18082)
+            other.sendall(b'H')
+            self.assertEqual(exact(home, 1), b'H')
+            self.stream(stack, 18081, 'zoro')
+            self.stream(stack, 17902, 'dmit')
+
+    def interrupted_renewal(self, *, refresh_home):
+        # Age only the first result. The kernel and both clocks then advance
+        # at the same rate, including the wait for actual refusal.
+        offset = [0]
+
+        def now():
+            return time.monotonic_ns() // 1_000_000 + offset[0]
+
+        controller = self.controller(clock=now)
+        self.timed_writer(controller)
+        store = self.model()
+        self.reconcile(controller, store)
+        self.assertTrue(controller.confirm(18081, controller.challenge(18081)))
+        offset[0] = 18500
+        self.assertTrue(controller.confirm(18083, controller.challenge(18083)))
+        controller.reconcile(store)
+        with ExitStack() as stack:
+            old, peer = self.stream(stack, 18081, 'zoro')
+            home, sibling = self.stream(stack, 18083, 'home')
+            select.select([], [], [], 1.55)
+            with self.assertRaises(ConnectionRefusedError):
+                self.dial(stack, 18081)
+            self.assertTrue(controller.confirm(18081, controller.challenge(18081)))
+            if refresh_home:
+                self.assertTrue(controller.confirm(18083, controller.challenge(18083)))
+            retired = []
+
+            def retire(request):
+                self.assertIn(18081, self.read_denied(), 'old lease never closed')
+                retired.append(request.ports)
+                return self.pool_ack(request)
+
+            controller.retire = retire
+            try:
+                controller.reconcile(store)
+            except PermissionError as error:
+                self.fail(f'alias expiry interrupted healthy peers: {error}')
+            self.assertEqual(retired, [(18081,)], 'renewed without retirement')
+            sibling.sendall(b'S')
+            self.assertEqual(exact(home, 1), b'S')
+            home.sendall(b'R')
+            self.assertEqual(exact(sibling, 1), b'R')
+            self.stream(stack, 18081, 'zoro')
+            self.stream(stack, 18083, 'home')
+            sender, receiver = (old, peer) if refresh_home else (peer, old)
+            self.check_refused_payload(sender, receiver, 'idle transport revived')
+
+    def test_expired_idle_renewal(self):
+        self.interrupted_renewal(refresh_home=False)
+
+    def test_simultaneous_renewal(self):
+        self.interrupted_renewal(refresh_home=True)
+
+    def test_dmit_kernel_gap(self):
+        # The kernel can close before the original proof deadline. A proof
+        # refresh must not reuse the round that authorized the old stream.
+        offset = [0]
+
+        def now():
+            return time.monotonic_ns() // 1_000_000 + offset[0]
+
+        controller = self.controller(clock=now)
+        owner = self.timed_writer(controller)
+        state = self.matched_dmit()
+        store = self.project(state)
+        self.reconcile(controller, store, dmit=state)
+        self.assertTrue(controller.confirm(18082, controller.challenge(18082)))
+        offset[0] = 18500
+        controller.reconcile(store, dmit=state)
+        until = owner.active[18082].deadline
+        with ExitStack() as stack:
+            old, peer = self.stream(stack, 18082, 'dmit')
+            select.select([], [], [], max(0, until - now() - 80) / 1000)
+            with self.assertRaises(ConnectionRefusedError):
+                self.dial(stack, 18082)
+            self.assertTrue(controller.confirm(18082, controller.challenge(18082)))
+            self.assertLess(now(), until, 'missed early kernel cutoff')
+            try:
+                controller.reconcile(store, dmit=state)
+            except PermissionError as error:
+                self.fail(f'early cutoff blocked native service: {error}')
+            self.assertIn(18082, controller.denied, 'old round crossed kernel gap')
+            self.stream(stack, 17902, 'dmit')
+            self.check_refused_payload(peer, old, 'expired stream revived')
+            fresh = state.advance(2, 'ok', 'ok', local_ok=True, alias='match', at_publish='match')
+            controller.reconcile(self.project(fresh), dmit=fresh)
+            with self.assertRaises(ConnectionRefusedError, msg='old proof crossed kernel gap'):
+                self.dial(stack, 18082)
+            self.assertTrue(controller.confirm(18082, controller.challenge(18082)))
+            controller.reconcile(self.project(fresh), dmit=fresh)
+            self.stream(stack, 18082, 'dmit')
+
+    def test_stalled_renewal_switch(self):
+        # Lose the old element after staging a fresh timer but before the
+        # atomic switch. Observe the result before any emergency guard.
+        controller = self.controller()
+        owner = self.timed_writer(controller)
+        self.reconcile(controller, self.model())
+        rules = self.policy.render({18081, 18082}, frozenset())
+        until = controller.clock() + 1500
+        owner(rules, deadlines=((18083, until),))
+        observed = []
+        with ExitStack() as stack:
+            old, peer = self.stream(stack, 18083, 'home')
+
+            def slow_switch(*args, data=None):
+                if data and 'flush chain' in data:
+                    self.assertLess(controller.clock(), until)
+                    select.select([], [], [], max(0, until + 50 - controller.clock()) / 1000)
+                    with self.assertRaises(ConnectionRefusedError):
+                        self.dial(stack, 18083)
+                    observed.append('closed')
+                return command(*args, data=data)
+
+            owner.nft = slow_switch
+            with self.assertRaises(subprocess.CalledProcessError, msg='renewal ignored the expired timer'):
+                owner(rules, deadlines=((18083, until + 10000),))
+            self.assertEqual(observed, ['closed'])
+            with self.assertRaises(ConnectionRefusedError):
+                self.dial(stack, 18083)
+            self.check_refused_payload(peer, old, 'silent transport crossed renewal gap')
+            self.stream(stack, 17901, 'zoro')
+
+    def test_changed_owner_with_fresh_proof(self):
+        controller = self.controller()
+        self.timed_writer(controller)
+        store = self.model()
+        self.reconcile(controller, store)
+        port = 18083
+        self.assertTrue(controller.confirm(port, controller.challenge(port)))
+        controller.reconcile(store)
+        with ExitStack() as stack:
+            self.stream(stack, port, 'home')
+            controller.identify = lambda p: self.stamp(p) + b':reload'
+            self.assertTrue(controller.confirm(port, controller.challenge(port)))
+            controller.retire = lambda request: self.pool_ack(request, retire=False)
+            with self.assertRaisesRegex(PermissionError, 'prior transport not retired',
+                                        msg='reload skipped old pool retirement'):
+                controller.reconcile(store)
+            with self.assertRaises(ConnectionRefusedError):
+                self.dial(stack, port)
+            self.stream(stack, 17901, 'zoro')
 
     def test_stalled_writer(self):
         # Advance the challenge age without moving a host clock. From here
@@ -727,7 +1005,7 @@ class Outlets(unittest.TestCase):
         controller = self.controller(clock=now)
         state = self.matched_dmit()
         store = self.project(state)
-        controller.close()
+        owner = self.timed_writer(controller)
         self.reconcile(controller, store)
         start = now()
         self.assertTrue(controller.confirm(18082, controller.challenge(18082)))
@@ -736,14 +1014,13 @@ class Outlets(unittest.TestCase):
 
         def stalled(rules, *, deadlines):
             if not deadlines:
-                return self.publish(rules)
+                return owner(rules, deadlines=deadlines)
             ((port, deadline),) = deadlines
             self.assertEqual(port, 18082)
             self.assertGreaterEqual(deadline, start + 20000)
             self.assertLessEqual(deadline - now(), 1200)
-            self.protect_window(port, deadline, now)
             with ExitStack() as stack:
-                self.assertTrue(self.publish(rules, deadlines=deadlines))
+                self.assertTrue(owner(rules, deadlines=deadlines))
                 first, upstream = self.stream(stack, port, 'dmit')
                 second, downstream = self.stream(stack, port, 'dmit')
                 self.assertLess(now(), deadline, 'fixture missed the initial window')
@@ -778,7 +1055,7 @@ class Outlets(unittest.TestCase):
         controller = self.controller(clock=now)
         state = self.matched_dmit()
         store = self.project(state)
-        controller.close()
+        owner = self.timed_writer(controller)
         self.reconcile(controller, store)
         self.assertTrue(controller.confirm(18081, controller.challenge(18081)))
         age = 2000
@@ -794,7 +1071,6 @@ class Outlets(unittest.TestCase):
                 self.assertEqual(deadlines, ())
             elif len(writes) == 2:
                 self.assertEqual(deadlines, first_only)
-                self.protect_window(18081, first_deadline, now)
             elif len(writes) == 3:
                 self.assertEqual(deadlines, first_only, 'union lost the continuing deadline')
             else:
@@ -802,8 +1078,7 @@ class Outlets(unittest.TestCase):
                 self.assertEqual(len(deadlines), 2, 'mixed release lost a deadline')
                 self.assertEqual(dict(deadlines).get(18081), first_deadline, 'continuing deadline changed')
                 self.assertEqual(dict(deadlines).get(18082), second_deadline, 'new deadline changed')
-                self.protect_window(18082, second_deadline, now)
-            self.assertTrue(self.publish(rules, deadlines=deadlines))
+            self.assertTrue(owner(rules, deadlines=deadlines))
             if len(writes) < 4:
                 return True
             with ExitStack() as stack:
@@ -1297,6 +1572,13 @@ class Outlets(unittest.TestCase):
                 # A retry of that same byte distinguishes silence from closure.
                 recipient.settimeout(3)
                 self.assertEqual(exact(recipient, 1), b'!')
+                # Finish this control before the next filter can block a FIN.
+                # Closing the remote end first leaves the proxy in FIN_WAIT1
+                # while the client still owes an acknowledgement.
+                client.shutdown(socket.SHUT_WR)
+                peer.shutdown(socket.SHUT_WR)
+                self.assertEqual(client.recv(1), b'')
+                self.assertEqual(peer.recv(1), b'')
 
     def check_first_sender(self, reverse):
         for port, name in ENTRIES[:4]:
@@ -1364,6 +1646,7 @@ if __name__ == '__main__':
     if 'private_ns' not in globals():
         raise SystemExit('ISOLATION_REFUSED: use the private replica launcher')
     component = runpy.run_path('/lab/local_outlets.py')
+    OutletWriter = runpy.run_path('/lab/outlet_writer.py')['OutletWriter']
     LocalOutlets = component['LocalOutlets']
     Recovery = component['Recovery']
     Retirement = component['Retirement']
