@@ -349,6 +349,40 @@ Verify the rules after the switch and again after the main write. Check the time
 On uncertainty, keep the guard active and discard the writer. Repeat closed acquisition before use.
 The service owner must remove any old expiry table under verified protection before a new start.
 
+### Dual primary startup
+
+The [listener worker](../router/lib/primary_listeners.py) checks two router rule mode services before startup.
+It does not change the single-exit service, laptop mode or router global mode.
+The installer does not activate this worker.
+
+Use one `PrimaryListeners(policy)` object with the approved `LocalOutlets` inventory and one native pin per exit.
+Keep its configuration unchanged. Do not reuse the object across controller restarts.
+
+- `zoro-xray`: Use transparent port `7895`, loopback port `7890` and the Zoro native port.
+- `dmit-xray`: Use transparent port `7896`, loopback port `7891` and the DMIT native port.
+
+Bind each authenticated proxy only to the router address on the local network.
+Remove port 7892 from both primary configurations. Leave the separate proxy service alone.
+
+1. Hold the controller lock. Verify the refusal rules and keep traffic closed during startup.
+   Verify the approved files, secrets and endpoints separately. Serialize calls in a bounded worker outside the event loop.
+2. Call `start(name, protected=True)` for the required exit. Use `zoro` or `dmit`.
+   The worker checks both files, runs both Xray configuration tests and checks current socket ownership.
+   It requests `start` for only that service. It never requests a restart or a reload.
+3. Track the returned process and reap its group within the service deadline.
+   A zero exit status does not prove that the service started.
+4. Call `verify(name)` for a fresh sample before probes and before release.
+   Compare the returned bytes across the operation. Discard earlier evidence after a change.
+   On any error, timeout or missing result, keep the affected route closed.
+
+The sample identifies the configuration, process and listening sockets. It does not authorize traffic.
+The worker needs a complete process view and both address families.
+A port can have two listening sockets. A single socket can also have two holders.
+
+Start from stopped services under protection. The worker cannot adopt an unknown configuration after a controller restart.
+Do not stop a healthy service to satisfy this check. Use the separate maintenance procedure for a controlled handoff.
+Check the final exit and address family separately. The listener check does not prove transparent delivery.
+
 ### Isolated verification
 
 Use synthetic identities, independent proxy processes and private receivers.
@@ -384,6 +418,15 @@ Run as an ordinary user with this command. Replace the example path with a trust
 ```sh
 timeout -k 5s 60s python3 -IBS tests/run_xray_outlets.py /path/to/xray
 ```
+
+Run the primary service checks separately under the same limits:
+
+```sh
+timeout -k 5s 60s python3 -IBS tests/run_xray_outlets.py --primaries /path/to/xray
+```
+
+These tests use real Xray processes and two private receivers.
+Test substitutes record the service commands and supply the service status. They do not test the OpenWrt service manager.
 
 The launcher requires private namespaces, an empty firewall and no default route before it creates a test network.
 It uses the system libraries in `/usr/lib64`. The two tunnel entries use local stand-ins.

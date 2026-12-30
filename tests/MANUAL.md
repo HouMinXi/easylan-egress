@@ -44,6 +44,7 @@ It does not run `xray_outlets.py`. That lab needs a trusted Xray binary and priv
 
 Follow the [isolated verification instructions](../docs/zoro-and-sessionless.md#isolated-verification) on a disposable test host.
 Use `tests/run_xray_outlets.py` from the repository root. Do not start the test module directly.
+The separate `--primaries` option runs `xray_primaries.py` under the same isolation checks.
 
 ## DNS native mutation adapter
 
