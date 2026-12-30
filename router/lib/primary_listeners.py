@@ -259,7 +259,10 @@ class PrimaryListeners:
                 self._check_start(key, pair[key])
         if any(_read(key) != pair[key] for key in _PORTS):
             raise PermissionError('configuration changed during startup')
+        # Only the checked helper gets the unit selector. Do not pass ambient
+        # service overrides or the controller lock into rc.common.
         helper = subprocess.Popen(unit_service_argv(name + '-xray'), stdin=subprocess.DEVNULL,
+                                  env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'DUAL_PRIMARY_START': name},
                                   start_new_session=True, close_fds=True, pass_fds=())
         self._starts[name] = _generation(pair[name]), helper
         return helper

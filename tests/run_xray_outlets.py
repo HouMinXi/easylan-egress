@@ -64,7 +64,14 @@ def launch(xray, *, primaries=False):
     hashes = {}
     files = ['tests/run_xray_outlets.py', 'tests/xray_outlets.py', 'router/lib/local_outlets.py']
     if primaries:
-        files.extend(['tests/xray_primaries.py', 'router/lib/primary_listeners.py'])
+        files.extend(['tests/xray_primaries.py', 'router/lib/primary_listeners.py',
+                      'router/services/procd/zoro-xray', 'router/services/procd/dual-primary'])
+        files.extend('tests/fixtures/openwrt-procd/' + name
+                     for name in ('upstream.tar.base64', 'jshn', 'ubus', 'logger'))
+        for name in ('busybox', 'basename', 'readlink', 'ln', 'env', 'flock', 'tr'):
+            binary = '/usr/bin/' + name
+            argv.extend(['--ro-bind', binary, binary])
+        argv.extend(['--symlink', 'busybox', '/usr/bin/sh'])
     else:
         files.extend(['router/lib/health_rounds.py', 'router/lib/outlet_writer.py'])
     for path in files:
