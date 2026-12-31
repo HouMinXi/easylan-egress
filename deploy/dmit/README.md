@@ -7,8 +7,11 @@ in `pass` and in the surflare-watchdog project memory, entry 115.
 | File | Purpose |
 |---|---|
 | `stage_dmit.py` | Stages xray VLESS+Reality with a TLS decoy fallback and a loopback-only stats API, then writes `/root/.dmit-client-params.json`. It generates `/root/.dmit-x25519.txt` itself on the first run. It does **not** install MariaDB, vnstat or sshd hardening; those were part of the first delivery and are not covered by these assets. |
-| `acceptance.sh` | Read-only acceptance with a real verdict (exit 1 on any failed check): TCP 443, region gate, IP ownership, decoy certificate. |
+| `acceptance.sh` | Read-only acceptance with a real verdict (exit 1 on any failed check): TCP 23847, region gate, IP ownership, decoy certificate. |
 | `client-params.json.template` | Shape of the client parameters. The live file is written by the staging script. |
+
+The server and client use TCP port 23847. The fallback destination still uses HTTPS on port 443.
+The statistics service listens only on loopback port 10085.
 
 ## State on 2026-12-15
 
@@ -32,8 +35,9 @@ service list truncated with `head -12`, which cut off `xray.service`.)
    from the activation mail.
 3. Run `DMIT_IP=<ip> bash acceptance.sh` and read the `RESULT:` line.
 
-Re-running the staging script keeps the existing uuid and shortId, so issued
-clients are not invalidated. The Reality keypair changes only when you replace
+The staging script keeps the existing uuid and shortId. It writes port 23847 even if the old client file specified 443.
+Update clients that still use the old port before you switch traffic.
+The Reality keypair changes only when you replace
 `/root/.dmit-x25519.txt` yourself. Backups of the live config are timestamped
 and are never overwritten by a later run.
 

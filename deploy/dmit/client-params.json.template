@@ -1,6 +1,6 @@
 {
   "address": "__SERVER_IPV4__",
-  "port": 443,
+  "port": 23847,
   "id": "__ID__",
   "publicKey": "__PUBLICKEY__",
   "shortId": "__SHORTID__",
