@@ -13,6 +13,7 @@ IP=${DMIT_IP:?set DMIT_IP to the address in the activation mail}
 SPOOF_DOMAIN=${SPOOF_DOMAIN:-www.samsung.com}
 SSH="ssh -o ConnectTimeout=10 -o BatchMode=yes -i $HOME/.ssh/id_ed25519_dmit -o IdentitiesOnly=yes root@$IP"
 
+PORT=23847
 PASS_N=0
 FAIL_N=0
 step() { printf '\n=== %s ===\n' "$1"; }
@@ -25,16 +26,16 @@ fail() {
 	FAIL_N=$((FAIL_N + 1))
 }
 
-step "1. TCP 443 handshake from home, no ICMP assumption"
-if timeout 15 bash -c "cat </dev/null >/dev/tcp/$IP/443" 2>/dev/null; then
-	pass "TCP 443 reachable from this host"
+step "1. TCP $PORT handshake from home, no ICMP assumption"
+if timeout 15 bash -c "cat </dev/null >/dev/tcp/$IP/$PORT" 2>/dev/null; then
+	pass "TCP $PORT reachable from this host"
 else
-	fail "TCP 443 not reachable from this host"
+	fail "TCP $PORT not reachable from this host"
 fi
 echo "NOTE: the spec also requires this handshake from the N100 pppoe-wan interface."
 
 step "2. Evening-peak path check, TCP mtr 30 minutes (manual, not counted)"
-echo "  mtr -T -P 443 -c 60 --report $IP"
+echo "  mtr -T -P $PORT -c 60 --report $IP"
 
 step "3. Region gate on the VPS itself"
 code=$($SSH 'curl -sS -o /dev/null -w "%{http_code}" -I --max-time 20 https://claude.ai 2>/dev/null || echo curl-failed' | tail -1)
@@ -55,12 +56,12 @@ $SSH 'curl -sS --max-time 20 https://api.ip.sb/geoip 2>/dev/null | tr -d "\n" | 
 	sed 's/^/    ip.sb: /'
 
 step "5. Reality fallback presents the decoy certificate"
-san=$(openssl s_client -connect "$IP:443" -servername "$SPOOF_DOMAIN" </dev/null 2>/dev/null |
+san=$(openssl s_client -connect "$IP:$PORT" -servername "$SPOOF_DOMAIN" </dev/null 2>/dev/null |
 	openssl x509 -noout -ext subjectAltName 2>/dev/null)
 if printf '%s' "$san" | grep -q "$SPOOF_DOMAIN"; then
 	pass "the TLS chain covers $SPOOF_DOMAIN, so the fallback is the decoy site"
 else
-	fail "no certificate for $SPOOF_DOMAIN on $IP:443"
+	fail "no certificate for $SPOOF_DOMAIN on $IP:$PORT"
 fi
 
 step "6. Real model request through this exit (manual, not counted)"

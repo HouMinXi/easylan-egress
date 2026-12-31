@@ -21,6 +21,7 @@ NEW = CONF.parent / "config.staged.json"
 KEYS = Path("/root/.dmit-x25519.txt")
 PARAMS = Path("/root/.dmit-client-params.json")
 DECOY = "www.samsung.com"
+LISTEN_PORT = 23847
 
 
 def run(cmd):
@@ -75,7 +76,7 @@ config = {
     "inbounds": [
         {
             "listen": "0.0.0.0",
-            "port": 443,
+            "port": LISTEN_PORT,
             "protocol": "vless",
             "settings": {
                 "clients": [
@@ -143,7 +144,7 @@ except (KeyError, PermissionError):
 PARAMS.write_text(json.dumps({
     # Re-running must not wipe the address the operator filled in.
     "address": previous.get("address", "__SERVER_IPV4__"),
-    "port": 443,
+    "port": LISTEN_PORT,
     "id": uuid,
     "publicKey": pub,
     "shortId": short_id,
