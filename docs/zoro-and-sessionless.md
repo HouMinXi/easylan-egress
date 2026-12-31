@@ -200,6 +200,23 @@ If `/etc/surflare/mode.conf` has unrecognized syntax, cannot be read, is non-reg
 
 For an ordinary full teardown in vendor mode, a missing DNS table needs no mode selection. An existing DNS table is removed only after its ownership is verified under the policy lock. A refused DNS step leaves that table intact but does not prevent removal of independent tables and routing rules; the command still returns nonzero. Retired and explicitly unknown session modes retain the early stop refusal described above. When bypass refresh acquires the policy lock but DNS validation refuses, it leaves the DNS table alone and still reconciles unrelated LAN and forwarding exception sets. A busy or unavailable policy lock defers the entire refresh attempt.
 
+### Dual DNS configuration checks
+
+The router helper can build and check a dual configuration. These functions do not start a resolver or change the installed selection.
+
+- Pass a validated policy with expired overrides removed. The caller must hold the policy lock during readback.
+- `render_dual` keeps the two account groups on their assigned local proxies.
+- The general group and the `foreign` compatibility group use the same proxy. A committed diversion takes precedence over a manual selection.
+- A health change alone does not change the DNS route. An ambiguous domain or a label without an exit stops generation.
+- `read_dual_fragment` checks the include path, selected file and domain list. It does not treat an older activation as proof of enrollment.
+
+The resolver reads the domain rules from `selected-exit.conf` (mode `0600`).
+The copy in `dns-domain-groups.conf` (mode `0644`) sits beside the policy file. It is for comparison only.
+Both files must belong to `root:root` and have one link. Keep domestic upstreams outside the default group.
+
+A file match does not prove that a process loaded the configuration or sent a query through the intended exit.
+The existing single-exit commands and the laptop service do not select dual operation.
+
 ### Guarded DNS transition
 
 The installed watchdog exposes `--dns-transition ACTION CLEARANCE`, where `ACTION` is `apply` (Surflare to retired), `rollback` (retired to Surflare), or `reconcile` (read back an outstanding attempt). This entry changes only DNS enforcement and the installed selection; it does not stop exits, remove temporary protection, or establish whole-router readiness.

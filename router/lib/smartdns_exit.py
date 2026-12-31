@@ -182,6 +182,11 @@ def probe_udp(
     return parse_dns_response(reply, txid, qname, qtype)
 
 
+_LOOPBACK = "127.0.0.1"
+_CF = "server-https https://cloudflare-dns.com/dns-query -host-ip 1.1.1.1"
+_GOOGLE = "server-https https://dns.google/dns-query -host-ip 8.8.8.8"
+
+
 def render(mode: str, ca_file: str) -> bytes:
     """Derive the default encrypted upstreams without changing site rules."""
     if mode not in {"zoro", "surflare", "blocked"}:
@@ -199,16 +204,172 @@ def render(mode: str, ca_file: str) -> bytes:
         lines.extend(
             [
                 f"ca-file {ca_file}",
-                f"proxy-server socks5://127.0.0.1:{port} -name selected",
-                (
-                    'server-https https://cloudflare-dns.com/dns-query '
-                    '-host-ip 1.1.1.1 -group foreign -proxy selected'
-                ),
-                "server-https https://dns.google/dns-query -host-ip 8.8.8.8"
-                " -group foreign -proxy selected",
+                f"proxy-server socks5://{_LOOPBACK}:{port} -name selected",
+                f"{_CF} -group foreign -proxy selected",
+                f"{_GOOGLE} -group foreign -proxy selected",
             ]
         )
     return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def compute_pin_domain_groups(model: dict) -> dict:
+    """Derive account groups from labels, never from the names of the pins."""
+    import re
+
+    if not isinstance(model, dict) or not isinstance(model.get("pins"), dict):
+        raise ValueError("invalid pins")
+    domains = model.get("protected_domains")
+    if not isinstance(domains, dict):
+        raise ValueError("invalid protected domains")
+    owners = {}
+    for label, suffixes in domains.items():
+        if not isinstance(label, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", label):
+            raise ValueError("invalid protected label")
+        if not isinstance(suffixes, list) or not suffixes:
+            raise ValueError("invalid_protected_suffix")
+        for suffix in suffixes:
+            if (not isinstance(suffix, str) or len(suffix) > 253
+                    or not suffix.isascii() or ".." in suffix):
+                raise ValueError("invalid_protected_suffix")
+            if not (re.fullmatch(r"^[a-z0-9]$", suffix)
+                    or re.fullmatch(r"^[a-z0-9][a-z0-9.-]*[a-z0-9]$", suffix)):
+                raise ValueError("invalid_protected_suffix")
+        if len(set(suffixes)) != len(suffixes):
+            raise ValueError("invalid_protected_suffix")
+    for pin in model["pins"].values():
+        if not isinstance(pin, dict) or pin.get("exit") not in ("zoro", "dmit"):
+            raise ValueError("invalid pin exit")
+        labels = pin.get("labels")
+        if (not isinstance(labels, list) or not all(isinstance(x, str) for x in labels)
+                or labels != sorted(set(labels))):
+            raise ValueError("invalid pin labels")
+        for label in labels:
+            if label not in domains:
+                raise ValueError("unknown_protected_label")
+            owners.setdefault(label, set()).add(pin["exit"])
+    if owners.keys() != domains.keys():
+        raise ValueError("unmapped_protected_label")
+    groups = {}
+    for label, suffixes in domains.items():
+        if len(owners[label]) != 1:
+            raise ValueError("pin_domain_overlap")
+        name = "pin_" + next(iter(owners[label]))
+        for suffix in suffixes:
+            if groups.setdefault(suffix, name) != name:
+                raise ValueError("pin_domain_overlap")
+    return groups
+
+
+def select_general_group(model: dict) -> str:
+    """Use a committed projection with expired overrides already removed."""
+    if not isinstance(model, dict) or not isinstance(model.get("diversion"), dict):
+        raise ValueError("invalid diversion")
+    state = model["diversion"].get("state")
+    overrides = model.get("overrides")
+    if state not in ("NONE", "ACTIVE", "DIVERT_HOLD"):
+        raise ValueError("invalid diversion")
+    if not isinstance(overrides, list) or len(overrides) > 1:
+        raise ValueError("invalid DNS overrides")
+    target = "zoro"
+    if overrides:
+        if not isinstance(overrides[0], dict) or overrides[0].get("target_exit") not in ("zoro", "dmit"):
+            raise ValueError("invalid DNS override")
+        target = overrides[0]["target_exit"]
+    if state != "NONE" or target == "dmit":
+        return "general_dmit"
+    return "general_zoro"
+
+
+def render_dual(model: dict, ca_file: str) -> bytes:
+    """Render the committed policy without changing local resolver settings."""
+    from pathlib import Path
+
+    if not isinstance(model, dict):
+        raise ValueError("invalid DNS policy")
+    epoch = model.get("policy_epoch")
+    if type(epoch) is not int or not 1 <= epoch < 2**53:
+        raise ValueError("invalid policy epoch")
+    if (not isinstance(ca_file, str) or not ca_file or not ca_file.isascii()
+            or not ca_file.isprintable() or any(c in ca_file for c in " #'\"\\")):
+        raise ValueError("unsupported CA path")
+    ca_file = str(Path(ca_file))
+    group = select_general_group(model)
+    proxy = "proxy_" + group.removeprefix("general_")
+    lines = [
+        f"# dual-policy-epoch={model['policy_epoch']}",
+        "serve-expired no",
+        f"ca-file {ca_file}",
+        f"proxy-server socks5://{_LOOPBACK}:7890 -name proxy_zoro",
+        f"proxy-server socks5://{_LOOPBACK}:7891 -name proxy_dmit",
+        f"{_CF} -group pin_zoro -exclude-default-group -proxy proxy_zoro",
+        f"{_GOOGLE} -group pin_dmit -exclude-default-group -proxy proxy_dmit",
+        f"{_CF} -group {group} -proxy {proxy}",
+        f"{_GOOGLE} -group {group} -proxy {proxy}",
+        f"{_CF} -group foreign -exclude-default-group -proxy {proxy}",
+    ]
+    return ("\n".join(lines) + "\n").encode("ascii") + render_domain_groups(model)
+
+
+def dns_domain_groups_path(policy_store):
+    from pathlib import Path
+
+    return Path(policy_store).parent / "dns-domain-groups.conf"
+
+
+def render_domain_groups(model: dict) -> bytes:
+    groups = compute_pin_domain_groups(model)
+    return "".join(f"nameserver /{s}/{groups[s]}\n" for s in sorted(groups)).encode("ascii")
+
+
+def check_pin_proxy_groups(model: dict, groups: dict) -> None:
+    """Check the parsed routes, independently of the fragment renderer."""
+    general = select_general_group(model)
+    default = "proxy_dmit" if general == "general_dmit" else "proxy_zoro"
+    routes = {"pin_zoro": "proxy_zoro", "pin_dmit": "proxy_dmit",
+              general: default, "foreign": default}
+    if not isinstance(groups, dict) or groups.keys() != routes.keys():
+        raise ValueError("pin proxy group mismatch")
+    for name, proxy in routes.items():
+        rows = groups[name]
+        if (not isinstance(rows, list) or len(rows) != (2 if name == general else 1)
+                or any(not isinstance(row, dict) or row.get("proxy") != proxy for row in rows)):
+            raise ValueError("pin proxy group mismatch")
+
+
+def verify_dual_fragment(model: dict, ca_file: str, payload: bytes, mirror: bytes):
+    """Validate generated or installed bytes before accepting resolver state."""
+    from pathlib import Path
+
+    if (not isinstance(payload, bytes) or not isinstance(mirror, bytes)
+            or payload != render_dual(model, ca_file)
+            or mirror != render_domain_groups(model) or not payload.endswith(mirror)):
+        raise ValueError("DNS fragment or domain mirror mismatch")
+    lines = payload[:len(payload) - len(mirror)].decode("ascii").splitlines()
+    if (len(lines) != 10 or lines[:3] != [f"# dual-policy-epoch={model['policy_epoch']}",
+                                       "serve-expired no", f"ca-file {Path(ca_file)}"]):
+        raise ValueError("invalid DNS header")
+    servers = {}
+    for line, name, port in zip(lines[3:5], ("proxy_zoro", "proxy_dmit"), (7890, 7891)):
+        url = f"socks5://{_LOOPBACK}:{port}"
+        if line.split() != ["proxy-server", url, "-name", name]:
+            raise ValueError("invalid DNS proxy binding")
+        servers[name] = url
+    general = select_general_group(model)
+    groups = {}
+    layout = [("pin_zoro", _CF), ("pin_dmit", _GOOGLE),
+              (general, _CF), (general, _GOOGLE), ("foreign", _CF)]
+    for line, (name, endpoint) in zip(lines[5:], layout):
+        parts = line.split()
+        prefix = [*endpoint.split(), "-group", name]
+        if name != general:
+            prefix.append("-exclude-default-group")
+        if parts[:-1] != [*prefix, "-proxy"]:
+            raise ValueError("invalid DNS upstream")
+        groups.setdefault(name, []).append({
+            "url": parts[1], "host_ip": parts[3], "proxy": parts[-1],
+        })
+    check_pin_proxy_groups(model, groups)
+    return dict(sorted(groups.items())), dict(sorted(servers.items()))
 
 
 def config_lines(data: bytes):
@@ -353,6 +514,46 @@ def inspect_enrollment(
             "selected exit requires one unconditional custom/include chain"
         )
     return True
+
+
+def read_dual_fragment(model: dict, conf_dir, ca_file, rendered, policy_store):
+    """Read the enrolled files under the caller's policy lock, without activation."""
+    from pathlib import Path
+    import stat
+
+    def identity(info):
+        return info.st_dev, info.st_ino, info.st_ctime_ns
+
+    def read(path, mode, size):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != mode
+                    or info.st_uid or info.st_gid or info.st_nlink != 1):
+                raise ValueError("untrusted resolver fragment")
+            data = stream.read(size + 1)
+            # A read can advance atime. The open descriptor pins the inode;
+            # ctime changes on writes and on ownership, mode or link changes.
+            if len(data) != size:
+                raise ValueError("resolver fragment size changed")
+            return data, identity(info)
+
+    conf_dir = Path(conf_dir)
+    try:
+        enrolled = inspect_enrollment(conf_dir, rendered=Path(rendered), prior=False)
+    except (ValueError, OSError) as error:
+        raise ValueError("resolver is not enrolled") from error
+    if enrolled is not True:
+        raise ValueError("resolver is not enrolled")
+    ca = str(ca_file)
+    selected = conf_dir / "selected-exit.conf"
+    domain_list = dns_domain_groups_path(policy_store)
+    fragment, first = read(selected, 0o600, len(render_dual(model, ca)))
+    mirror, second = read(domain_list, 0o644, len(render_domain_groups(model)))
+    groups, servers = verify_dual_fragment(model, ca, fragment, mirror)
+    if identity(selected.lstat()) != first or identity(domain_list.lstat()) != second:
+        raise ValueError("resolver fragment changed during readback")
+    return fragment, mirror, groups, servers
 
 
 def atomic_write(path, data: bytes, mode: int = 0o644):
