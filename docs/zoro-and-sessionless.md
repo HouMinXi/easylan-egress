@@ -157,18 +157,44 @@ Under `SESSION_MODE=retired`, startup and the main loop skip `surflare` binary v
 
 `_ensure_retired_substrate` maintains `inet surflare` (`output` `type route` and `prerouting` `type filter priority mangle`) with `lo`, `0xff`, `fib daddr type local`, `@lan_ranges`, and `@cn_output` exemptions plus a router TCP `0x2` mark rule so Zoro DNS and probe egress work without an active Surflare session.
 
-`surflare-bootlock` (`START=18`) arms `surflare_boot_lock` only when invoked through the early-boot rc.d entry point, records the boot identity and the original deadline, and never releases the guard on a timer: the deadline alarm only reports an unverified handoff. The watchdog releases the guard under the policy lock once its killswitch is armed and publishes a completion record in the same batch. In `SESSION_MODE=retired`, `stop_service()`, `cleanup()`, `deadman()`, and `--teardown` keep household firewall tables active.
+### Early boot protection
 
-Accepted failure mode: the guard has **no timeout release**. If the watchdog never reaches a
-successful killswitch install, `surflare_boot_lock` stays armed for the rest of that boot and LAN
-clients lose non-private forwarding. Router management (SSH/web UI, DHCP, DNS to the router) and the
-two tailnet hosts are unaffected because the guard only hooks `forward`, so the box stays repairable
-from inside the LAN. Recovery is `nft destroy table inet surflare_boot_lock` followed by fixing
-whatever kept the watchdog from arming the killswitch. The deadline alarm's
-`Boot handoff unverified; deadline missed` log line is the signal that this has happened; it reports
-and never removes anything. A guard that is still present while the killswitch is already armed is
-re-released by the watchdog's reconcile loop, which also republishes a lost completion record instead
-of re-arming the guard.
+Only the early boot link can create the first arm record. The boot service records the boot identity and deadline before installation.
+The deadline alarm reports status. It never removes rules. A restart keeps the original deadline.
+
+In standalone router mode, the watchdog releases the forwarding guard after the killswitch takes over.
+The watchdog checks ownership again under the policy lock. It keeps the first completion time on a retry.
+If a standalone release cannot verify the table, it reports failure and leaves the table intact.
+After an interrupted release, it can publish a missing completion record without a second installation.
+
+Dual router mode adds a local input filter at priority `-4` in the same transaction as the forwarding guard at `-200`.
+Both chains belong to `inet surflare_boot_lock`. The input filter checks local destinations from `br-lan` only.
+The filter does not block management, name resolution or DHCP (Dynamic Host Configuration Protocol) traffic.
+It does not reject a transparent connection to a nonlocal destination.
+
+- Reject direct stream connections to ports 7890 through 7892, 7895, 7896, 10800 and 10808.
+- Reject datagrams to ports 7890 through 7892 and 10808.
+- Reject both protocols on ports 17901 through 17929 and 18081 through 18083.
+
+The links `S97dmit-xray` and `S98dual-policy` each require dual protection even before the first policy file exists.
+A dual, migrating or unreadable policy also requires that protection. So does a rollback halt or a current migration marker.
+A stale marker with a valid prior boot identity does not block a standalone boot.
+
+The legacy watchdog cannot release a dual table or confirm the controller handoff.
+Only the controller can verify the replacement protection and release the whole table.
+The installer does not activate a dual controller. Do not enable the dual links on a standalone router.
+
+On a repeated dual boot, the service checks both chains under the policy lock.
+It can restore only the missing input chain if the remaining rules match the complete dual forwarding template.
+It can create a missing table before handoff. It refuses an unknown table, an unreadable result or a controller handoff record.
+
+A failed check is not proof of protection. Keep proxy listeners inaccessible until the controller verifies the rules.
+If the guard remains active, clients can lose nonprivate forwarding. Check the boot log and the table from the local network.
+Do not remove the guard to clear an alarm.
+
+### Session mode and teardown
+
+In `SESSION_MODE=retired`, `stop_service()`, `cleanup()`, `deadman()` and `--teardown` keep household firewall tables active.
 
 If `/etc/surflare/mode.conf` has unrecognized syntax, cannot be read, is non-regular, or is a broken symlink, `_read_session_mode()` resolves `unknown`. Startup fails closed, while `--teardown`, `cleanup()`, `stop_service()`, `deadman()`, and hotplug scripts block destructive table removal and `:10800` loading (`--teardown-all` serves as explicit override). One-shot `--retire-session` requires an already installed `retired` selection and a verified DNS table before stopping the vendor processes or rebuilding policy. It acquires the instance lock and refuses while another watchdog instance is active. It neither changes the installed selection nor provides a shortcut around DNS migration.
 
@@ -462,6 +488,20 @@ These tests use real Xray processes and two private receivers.
 The boot checks run the pinned OpenWrt shell scripts and record service definitions on a substitute bus.
 The test starts both commands from these definitions. The bus reports the resulting process identifiers.
 This does not test the service manager daemon or its restart behavior.
+
+Run the separate early boot checks under the same limits:
+
+```sh
+timeout -k 5s 60s python3 -IBS tests/run_xray_outlets.py --boot /path/to/xray
+```
+
+The early boot suite uses these tools in `/usr/bin`:
+
+- `busybox` with ash, `bash`, `awk`, `grep`, `stat`, `jq`, `flock` and `timeout`
+- `cat`, `chmod`, `cmp`, `mkdir`, `mv`, `readlink` and `sleep`
+
+It checks local port access before, during and after protection. It also checks recovery and watchdog ownership changes.
+The management and name service checks exchange bytes. They do not validate the application protocols.
 
 The launcher requires private namespaces, an empty firewall and no default route before it creates a test network.
 It uses the system libraries in `/usr/lib64`. The two tunnel entries use local stand-ins.

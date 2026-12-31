@@ -29,7 +29,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def launch(xray, *, primaries=False):
+def launch(xray, *, primaries=False, boot=False):
     require(os.geteuid() != 0 and sys.flags.isolated and __debug__, 'unprivileged python -I')
     require(hasattr(os, 'setns') and hasattr(os, 'unshare'), 'Python namespace support')
     require(len(os.sched_getaffinity(0)) == 1, 'bind to one CPU')
@@ -63,7 +63,15 @@ def launch(xray, *, primaries=False):
                  '--ro-bind', str(Path(sys.executable).resolve()), '/usr/bin/python3'])
     hashes = {}
     files = ['tests/run_xray_outlets.py', 'tests/xray_outlets.py', 'router/lib/local_outlets.py']
-    if primaries:
+    if boot:
+        files.extend(['tests/xray_boot_guard.py', 'router/services/procd/surflare-bootlock',
+                      'surflare_watchdog.sh'])
+        argv.extend(['--cap-add', 'CAP_NET_BIND_SERVICE'])
+        for name in ('busybox', 'bash', 'awk', 'grep', 'stat', 'jq', 'flock', 'timeout',
+                     'cat', 'chmod', 'cmp', 'mkdir', 'mv', 'readlink', 'sleep'):
+            argv.extend(['--ro-bind', str(Path('/usr/bin', name).resolve(strict=True)),
+                         '/usr/bin/' + name])
+    elif primaries:
         files.extend(['tests/xray_primaries.py', 'router/lib/primary_listeners.py',
                       'router/services/procd/zoro-xray', 'router/services/procd/dual-primary'])
         files.extend('tests/fixtures/openwrt-procd/' + name
@@ -129,7 +137,8 @@ def inside(parent, hashes, version):
                           env_keys=sorted(os.environ), sources=hashes, xray=version,
                           version=check('xray', 'version').splitlines()[0],
                           nft=check('nft', '--version').strip())), flush=True)
-    suite = 'xray_primaries.py' if 'xray_primaries.py' in hashes else 'xray_outlets.py'
+    suite = next((f for f in ('xray_boot_guard.py', 'xray_primaries.py') if f in hashes),
+                 'xray_outlets.py')
     sys.argv = ['/lab/' + suite, '-v']
     runpy.run_path(sys.argv[0], run_name='__main__', init_globals={'private_ns': actual})
 
@@ -139,7 +148,9 @@ if __name__ == '__main__':
         launch(Path(sys.argv[1]))
     elif len(sys.argv) == 3 and sys.argv[1] == '--primaries':
         launch(Path(sys.argv[2]), primaries=True)
+    elif len(sys.argv) == 3 and sys.argv[1] == '--boot':
+        launch(Path(sys.argv[2]), boot=True)
     elif len(sys.argv) == 5 and sys.argv[1] == '--inside':
         inside(json.loads(sys.argv[2]), json.loads(sys.argv[3]), sys.argv[4])
     else:
-        raise SystemExit('usage: python3 -IBS tests/run_xray_outlets.py [--primaries] /path/to/xray')
+        raise SystemExit('usage: python3 -IBS tests/run_xray_outlets.py [--primaries|--boot] /path/to/xray')

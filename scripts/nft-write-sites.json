@@ -420,25 +420,11 @@
     "reason": "Shared-lock replacement of killswitch output; boot-lock deletion concerns a separate table."
   },
   {
-    "id": "4ef68721c3f105c786a72b4c01f1574305337b2c05bb5691f2e005dc408e32c8:1",
-    "owner": "_boot_release_locked",
-    "command": "nft destroy table inet surflare_boot_lock",
-    "wrapped": false,
-    "reason": "The boot guard is released while this shell holds the policy lock: _release_boot_guard takes fd 8 before calling this function, and the completion record is published in the same locked batch."
-  },
-  {
     "id": "844f2750f3a06a6b136b5a7dc062899ea0309ae433fb7ca895623aafa77e37e8:1",
     "owner": "_boot_release_locked",
     "command": "nft destroy table inet surflare_boot_lock",
     "wrapped": false,
-    "reason": "The boot guard is released while this shell holds the policy lock: _release_boot_guard takes fd 8 before calling this function, and the completion record is published in the same locked batch."
-  },
-  {
-    "id": "844f2750f3a06a6b136b5a7dc062899ea0309ae433fb7ca895623aafa77e37e8:2",
-    "owner": "_boot_release_locked",
-    "command": "nft destroy table inet surflare_boot_lock",
-    "wrapped": false,
-    "reason": "The boot guard is released while this shell holds the policy lock: _release_boot_guard takes fd 8 before calling this function, and the completion record is published in the same locked batch."
+    "reason": "This shell holds the policy lock on descriptor 8 across guard verification, removal and any completion record."
   },
   {
     "id": "7c1568557b9ae3e99e29bc6f7d241b6b83b841fbcd0ec409653b56d96018ac33:1",
