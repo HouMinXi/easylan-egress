@@ -1680,6 +1680,365 @@ class SelectedExit(unittest.TestCase):
         self.assertNotIn("proxy-server", blocked)
         self.assertIn("serve-expired no", blocked)
 
+    def dual_model(self):
+        return {
+            "policy_epoch": 7,
+            "pins": {
+                "first": {"exit": "dmit", "labels": ["fixed_b"]},
+                "second": {"exit": "zoro", "labels": ["fixed_a"]},
+            },
+            "protected_domains": {
+                "fixed_a": ["alpha.example"],
+                "fixed_b": ["beta.example", "app.example"],
+            },
+            "diversion": {"state": "NONE"},
+            "overrides": [],
+        }
+
+    def test_dual_pins_survive_diversion(self):
+        model = self.dual_model()
+        self.assertTrue(callable(getattr(self.helper, "render_dual", None)),
+                        "a single selected proxy cannot represent both pins")
+        pins = ["nameserver /alpha.example/pin_zoro",
+                "nameserver /app.example/pin_dmit",
+                "nameserver /beta.example/pin_dmit"]
+        for state, target in [("NONE", "zoro"), ("ACTIVE", "dmit"),
+                              ("DIVERT_HOLD", "dmit")]:
+            with self.subTest(state=state):
+                model["diversion"]["state"] = state
+                data = self.helper.render_dual(model, str(self.ca))
+                lines = data.decode("ascii").splitlines()
+                self.assertEqual(lines[:3], ["# dual-policy-epoch=7",
+                                             "serve-expired no", f"ca-file {self.ca}"])
+                self.assertEqual(lines[-3:], pins)
+                self.assertEqual(len(lines), 13)
+                self.assertTrue(data.endswith(b"\n"))
+                self.assertNotIn(b":10808", data)
+                for index, name in enumerate(("zoro", "dmit")):
+                    self.assertTrue(lines[3 + index].endswith(
+                        f":{7890 + index} -name proxy_{name}"))
+                    self.assertTrue(lines[5 + index].endswith(
+                        f"-group pin_{name} -exclude-default-group -proxy proxy_{name}"))
+                for line in lines[7:9]:
+                    self.assertTrue(line.endswith(
+                        f"-group general_{target} -proxy proxy_{target}"))
+                self.assertTrue(lines[9].endswith(
+                    f"-group foreign -exclude-default-group -proxy proxy_{target}"))
+
+    def test_dual_account_conflicts(self):
+        model = self.dual_model()
+        pins = model["pins"]
+        # A shared label must fail even without a second label for the same suffix.
+        pins["second"]["labels"] = ["fixed_a", "fixed_b"]
+        with self.assertRaisesRegex(ValueError, "pin_domain_overlap"):
+            self.helper.render_dual(model, str(self.ca))
+        pins["second"]["labels"] = ["fixed_a"]
+        pins["third"] = {"exit": "dmit", "labels": ["fixed_b"]}
+        domains = model["protected_domains"]
+        domains["other"] = ["app.example"]
+        pins["third"]["labels"].append("other")
+        self.assertEqual(self.helper.compute_pin_domain_groups(model), {
+            "alpha.example": "pin_zoro", "app.example": "pin_dmit",
+            "beta.example": "pin_dmit",
+        })
+        for labels, reason in [(["fixed_a", "fixed_b"], "pin_domain_overlap"),
+                               (["fixed_a", "other"], "pin_domain_overlap"),
+                               (["unknown"], "unknown_protected_label"),
+                               ([], "unmapped_protected_label")]:
+            with self.subTest(labels=labels):
+                pins["second"]["labels"] = labels
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.helper.render_dual(model, str(self.ca))
+        pins["second"]["labels"] = ["fixed_a"]
+        domains["other"] = ["alpha.example"]
+        with self.assertRaisesRegex(ValueError, "pin_domain_overlap"):
+            self.helper.render_dual(model, str(self.ca))
+
+    def test_dual_domain_validation_order(self):
+        model = self.dual_model()
+        model["pins"]["second"]["labels"] = ["fixed_b"]
+        with self.assertRaisesRegex(ValueError, "unmapped_protected_label"):
+            self.helper.compute_pin_domain_groups(model)
+        model["pins"]["second"]["labels"].append("missing")
+        with self.assertRaisesRegex(ValueError, "unknown_protected_label"):
+            self.helper.compute_pin_domain_groups(model)
+        model["pins"]["second"]["labels"] = ["fixed_a", "fixed_a"]
+        with self.assertRaisesRegex(ValueError, "invalid pin labels"):
+            self.helper.compute_pin_domain_groups(model)
+        model["pins"]["second"]["labels"] = ["fixed_a"]
+        model["protected_domains"]["fixed_a"] = ["a", "b" * 253]
+        model["policy_epoch"] = 2**53 - 1
+        self.assertEqual(self.helper.render_dual(model, str(self.ca)).splitlines()[0],
+                         f"# dual-policy-epoch={2**53 - 1}".encode())
+
+    def test_dual_invalid_projection(self):
+        for name, values in {
+            "pins": [None, [], {"x": None}, {"x": {"exit": "unknown", "labels": []}}],
+            "protected_domains": [None, [], {"fixed_a": ["a..b"]}],
+            "diversion": [None, {}, {"state": "other"}],
+            "overrides": [None, {}, [None], [{"target_exit": "other"}],
+                          [{"target_exit": "zoro"}] * 2],
+            "policy_epoch": [None, True, 1.0, 0, -1, 2**53],
+        }.items():
+            for value in values:
+                with self.subTest(key=name, value=value):
+                    model = self.dual_model()
+                    model[name] = value
+                    with self.assertRaises(ValueError):
+                        self.helper.render_dual(model, str(self.ca))
+        for suffixes in ([], ["a", "a"], ["x/other"], ["X"], [""], ["-a"],
+                         ["x."], ["a" * 254], [chr(233)], [1], [["x"]], "abc"):
+            with self.subTest(suffixes=suffixes):
+                model = self.dual_model()
+                model["protected_domains"]["fixed_a"] = suffixes
+                with self.assertRaisesRegex(ValueError, "invalid_protected_suffix"):
+                    self.helper.render_dual(model, str(self.ca))
+        for ca in ("", None, "/tmp/bad file", "bad#name", "ca\nserver", "a\x00", "a'", 'a"'):
+            with self.subTest(ca=ca), self.assertRaises(ValueError):
+                self.helper.render_dual(self.dual_model(), ca)
+
+    def test_dual_selection_uses_committed_routing_not_health(self):
+        model = self.dual_model()
+        model["exit_state"] = {"zoro": {"ipv4": {"health": "CONFIRMED_LOSS"}}}
+        self.assertEqual(self.helper.select_general_group(model), "general_zoro")
+        for target in ("zoro", "dmit"):
+            model["overrides"] = [{"target_exit": target}]
+            for state in ("NONE", "ACTIVE", "DIVERT_HOLD"):
+                with self.subTest(state=state, target=target):
+                    model["diversion"]["state"] = state
+                    chosen = target if state == "NONE" else "dmit"
+                    group = self.helper.select_general_group(model)
+                    self.assertEqual(group, "general_" + chosen)
+                    payload = self.helper.render_dual(model, str(self.ca))
+                    self.assertIn(f"-group {group} -proxy proxy_{chosen}\n".encode(), payload)
+        model["diversion"]["state"] = "NONE"
+        model["overrides"] = []
+        self.assertEqual(self.helper.select_general_group(model), "general_zoro")
+
+    def test_dual_fragment_readback(self):
+        from unittest.mock import patch
+
+        model = self.dual_model()
+        self.assertTrue(callable(getattr(self.helper, "verify_dual_fragment", None)),
+                        "the selected include needs an independent readback")
+        payload = self.helper.render_dual(model, str(self.ca))
+        mirror = b"".join(line for line in payload.splitlines(keepends=True)
+                          if line.startswith(b"nameserver "))
+        verify = self.helper.verify_dual_fragment
+        for group in ("NONE", "DIVERT_HOLD"):
+            model["diversion"]["state"] = group
+            payload = self.helper.render_dual(model, str(self.ca))
+            groups, servers = verify(model, str(self.ca), payload, mirror)
+            self.assertEqual(set(servers), {"proxy_zoro", "proxy_dmit"})
+            general = "general_zoro" if group == "NONE" else "general_dmit"
+            self.assertEqual(set(groups), {"pin_zoro", "pin_dmit", "foreign", general})
+            self.assertEqual(len(groups[general]), 2)
+            self.assertEqual(groups["pin_dmit"][0]["proxy"], "proxy_dmit")
+            self.assertEqual(set(groups["pin_zoro"][0]), {"proxy", "host_ip", "url"})
+            with self.assertRaises(ValueError):
+                verify(model, str(self.ca), payload, b"")
+            with self.assertRaises(ValueError):
+                verify(model, str(self.ca), payload + b"serve-expired yes\n", mirror)
+            for old, new in [(b"-proxy proxy_zoro", b"-proxy proxy_dmit"),
+                             (b"-proxy proxy_dmit", b"-proxy proxy_zoro"),
+                             (b":7890 ", b":7891 "), (b"epoch=7", b"epoch=9"),
+                             (b"serve-expired no", b"serve-expired yes"),
+                             (b"-exclude-default-group ", b""),
+                             (b"/alpha.example/pin_zoro", b"/alpha.example/pin_dmit"),
+                             (b"-group foreign", b"-group other"),
+                             (b"https://dns.google/", b"https://wrong.example/")]:
+                with self.subTest(group=group, defect=old):
+                    bad = payload.replace(old, new, 1)
+                    self.assertNotEqual(bad, payload)
+                    with patch.object(self.helper, "render_dual", return_value=bad):
+                        with self.assertRaises(ValueError):
+                            verify(model, str(self.ca), bad, mirror)
+
+    def test_dual_proxy_groups_do_not_accept_an_alternate_path(self):
+        from unittest.mock import patch
+
+        model = self.dual_model()
+        mirror = self.helper.render_domain_groups(model)
+        for state, target in (("NONE", "zoro"), ("ACTIVE", "dmit")):
+            model["diversion"]["state"] = state
+            wrong = "dmit" if target == "zoro" else "zoro"
+            data = self.helper.render_dual(model, str(self.ca))
+            for line in (7, 8, 9):
+                with self.subTest(state=state, line=line):
+                    lines = data.splitlines(keepends=True)
+                    original = lines[line]
+                    lines[line] = original.replace(
+                        f"proxy_{target}".encode(), f"proxy_{wrong}".encode()
+                    )
+                    self.assertNotEqual(lines[line], original)
+                    bad = b"".join(lines)
+                    with patch.object(self.helper, "render_dual", return_value=bad):
+                        with self.assertRaisesRegex(ValueError, "pin proxy group mismatch"):
+                            self.helper.verify_dual_fragment(model, str(self.ca), bad, mirror)
+
+    def test_dual_empty_domain_mirror(self):
+        model = dict(self.dual_model(), pins={}, protected_domains={})
+        self.assertTrue(hasattr(self.helper, "dns_domain_groups_path"))
+        self.assertEqual(self.helper.dns_domain_groups_path(self.conf / "policy.json"),
+                         self.conf / "dns-domain-groups.conf")
+        self.assertEqual(self.helper.render_domain_groups(model), b"")
+        data = self.helper.render_dual(model, str(self.ca))
+        self.assertNotIn(b"nameserver ", data)
+        self.helper.verify_dual_fragment(model, str(self.ca), data, b"")
+
+    def read_pair(self, model, rendered, policy, *, uid=0, gid=0, change=False, opener=None):
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        def metadata(fd):
+            info = os.fstat(fd)
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_uid=uid, st_gid=gid,
+                st_nlink=info.st_nlink, st_dev=info.st_dev, st_ino=info.st_ino,
+                st_ctime_ns=info.st_ctime_ns + int(change),
+            )
+
+        def check():
+            return self.helper.read_dual_fragment(
+                model, self.conf, self.ca, rendered, policy
+            )
+
+        if not (uid or gid or change or opener or os.geteuid() or os.getegid()):
+            return check()
+        # Only the resolver sees the simulated owner or metadata change.
+        with patch.object(self.helper, "os", wraps=os) as local:
+            local.O_RDONLY = os.O_RDONLY
+            local.O_NOFOLLOW = os.O_NOFOLLOW
+            local.O_NONBLOCK = os.O_NONBLOCK
+            local.fstat.side_effect = metadata
+            if opener:
+                local.open.side_effect = opener
+            return check()
+
+    def test_dual_enrollment_and_files(self):
+        import os
+
+        model = self.dual_model()
+        selected = self.conf / "selected-exit.conf"
+        store = self.conf.parent / "store"
+        store.mkdir()
+        policy = store / "policy.json"
+        policy.write_bytes(b"not a policy to load here")
+        mirror = store / "dns-domain-groups.conf"
+        rendered = self.conf.parent / "rendered.conf"
+        rendered.write_text(f"conf-file {self.custom}\n")
+        self.assertTrue(hasattr(self.helper, "read_dual_fragment"),
+                        "enrollment alone cannot validate the two files")
+
+        def read(**kwargs):
+            return self.read_pair(model, rendered, policy, **kwargs)
+
+        self.enroll()
+        custom = self.custom.read_bytes()
+        payload = self.helper.render_dual(model, str(self.ca))
+        groups = self.helper.render_domain_groups(model)
+        selected.write_bytes(payload)
+        mirror.write_bytes(groups)
+        selected.chmod(0o600)
+        mirror.chmod(0o644)
+        for fault in ({"uid": 1}, {"gid": 1}, {"change": True}):
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                read(**fault)
+        # Reading can update the access time without a configuration change.
+        for path in (selected, mirror):
+            os.utime(path, ns=(0, path.stat().st_mtime_ns))
+        try:
+            valid = read()
+        except ValueError as error:
+            changed = [file.name for file in (selected, mirror) if file.stat().st_atime_ns]
+            self.fail(f"stable files rejected after read: {error}; atime changes: {changed}")
+        self.assertEqual(valid[:2], (payload, groups))
+        self.assertEqual(valid[2:], self.helper.verify_dual_fragment(
+            model, str(self.ca), payload, groups
+        ))
+        self.assertEqual(self.custom.read_bytes(), custom)
+        for bad in (b"", custom * 2, b"group-begin partial\n" + custom + b"group-end\n",
+                    custom + b"server-https https://unmanaged.example/dns-query\n"):
+            with self.subTest(site=bad):
+                self.custom.write_bytes(bad)
+                with self.assertRaisesRegex(ValueError, "^resolver is not enrolled$"):
+                    read()
+                self.assertEqual(self.custom.read_bytes(), bad)
+        self.custom.write_bytes(custom)
+        for path in (selected, mirror):
+            saved = path.read_bytes()
+            other = path.with_suffix(".old")
+            for defect in ("drift", "same-size", "symlink", "hardlink", "missing", "fifo", "mode"):
+                with self.subTest(path=path.name, defect=defect):
+                    path.replace(other)
+                    if defect in ("drift", "same-size"):
+                        path.write_bytes(saved + b"\n" if defect == "drift" else b"?" + saved[1:])
+                        path.chmod(0o600 if path == selected else 0o644)
+                    elif defect == "symlink":
+                        path.symlink_to(other)
+                    elif defect == "hardlink":
+                        path.hardlink_to(other)
+                    elif defect == "fifo":
+                        os.mkfifo(path)
+                    elif defect == "mode":
+                        path.write_bytes(saved)
+                        path.chmod(0o644 if path == selected else 0o600)
+                    try:
+                        expected = OSError if defect in ("symlink", "missing") else ValueError
+                        with self.assertRaises(expected):
+                            read()
+                    finally:
+                        path.unlink(missing_ok=True)
+                        other.replace(path)
+                    self.assertEqual(read(), valid)
+        self.assertEqual(policy.read_bytes(), b"not a policy to load here")
+
+    def test_dual_read_rejects_replaced_path(self):
+        import os
+
+        self.enroll()
+        model = self.dual_model()
+        selected = self.conf / "selected-exit.conf"
+        policy = self.conf / "policy.json"
+        mirror = self.conf / "dns-domain-groups.conf"
+        mirror.write_bytes(self.helper.render_domain_groups(model))
+        mirror.chmod(0o644)
+        replacement = self.conf / "replacement"
+        selected.write_bytes(self.helper.render_dual(model, str(self.ca)))
+        selected.chmod(0o600)
+        replacement.write_bytes(b"other configuration\n")
+        replacement.chmod(0o600)
+
+        def replace_at_mirror(path, flags):
+            if path == mirror:
+                replacement.replace(selected)
+            return os.open(path, flags)
+
+        with self.assertRaisesRegex(ValueError, "resolver fragment changed"):
+            self.read_pair(model, self.custom, policy, opener=replace_at_mirror)
+        self.assertEqual(selected.read_bytes(), b"other configuration\n")
+
+    def test_dual_directory_requires_real_enrollment(self):
+        from unittest.mock import patch
+
+        self.assertTrue(hasattr(self.helper, "read_dual_fragment"))
+        selected = self.conf / "selected-exit.conf"
+        model = self.dual_model()
+        with patch.object(self.helper, "inspect_enrollment", return_value=False) as inspect:
+            with self.assertRaisesRegex(ValueError, "resolver is not enrolled"):
+                self.helper.read_dual_fragment(
+                    model, self.conf, self.ca, self.custom, self.conf / "policy.json"
+                )
+            inspect.assert_called_once_with(self.conf, rendered=self.custom, prior=False)
+        with patch.object(self.helper, "inspect_enrollment", side_effect=PermissionError):
+            with self.assertRaisesRegex(ValueError, "^resolver is not enrolled$") as error:
+                self.helper.read_dual_fragment(
+                    model, self.conf, self.ca, self.custom, self.conf / "policy.json"
+                )
+            self.assertIsInstance(error.exception.__cause__, PermissionError)
+        self.assertFalse(selected.exists())
+
     def test_prepare_is_idempotent_and_does_not_edit_site_rules(self):
         self.enroll()
         before = self.custom.read_bytes()
