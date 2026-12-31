@@ -4,9 +4,9 @@
 
 # Boot-time lockdown: block LAN overseas traffic before surflare-watchdog
 # starts.  Loads a minimal nft table at S18 (before S19firewall/S20network)
-# that REJECTs non-RFC1918 forwarded traffic from br-lan.  The watchdog
-# owns removal. The deadline alarm reports an unverified handoff without
-# altering the firewall, even when the watchdog has not started.
+# that restricts forwarding from br-lan. A dual deployment also refuses
+# direct access to local proxies until the controller takes over. The
+# deadline alarm reports the handoff status without changing the rules.
 
 USE_PROCD=1
 START=18
@@ -97,7 +97,7 @@ _boot_release_tick() {
 # Compare the release readback with the original deadline, not the wake time.
 _boot_report() {
 	local deadline="$4" released
-	if released=$(_boot_release_tick "$@"); then
+	if _boot_legacy_owner && released=$(_boot_release_tick "$@"); then
 		if [ "$released" -le "$deadline" ]; then
 			logger -t surflare-bootlock "Boot handoff verified on time; release=$released deadline=$deadline"
 		else
@@ -212,45 +212,183 @@ _boot_schedule() {
 	return 1
 }
 
-# Cold boot replaces its own table. Recovery only creates a missing table:
-# if another writer installed one after the read, the whole batch must fail.
-_boot_install_guard() {
-	local op
+# S97 and S98 may exist before the first policy file. Never infer that
+# the watchdog owns the handoff from a session mode or a start request.
+_boot_legacy_owner() {
+	local path
+	for path in /etc/rc.d/S98dual-policy /etc/rc.d/S97dmit-xray; do
+		[ ! -e "$path" ] && [ ! -L "$path" ] || return 1
+	done
+	[ ! -L /etc/dual-policy ] || return 1
+	[ -e /etc/dual-policy ] || return 0
+	# Only confirmed absence or an unambiguous legacy record permits release.
+	# A stale migration marker must not hold the next boot indefinitely.
+	timeout -k 1 3 /usr/bin/python3 -IBS - 9>&- 2>/dev/null <<'PY'
+import json
+import os
+import re
+import stat
+import sys
+
+store = os.lstat('/etc/dual-policy')
+if not stat.S_ISDIR(store.st_mode) or store.st_uid or store.st_gid or store.st_mode & 0o022:
+    sys.exit(1)
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(pairs) != len(obj):
+        sys.exit(1)
+    return obj
+
+
+def record(name, limit):
+    path = '/etc/dual-policy/' + name
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= limit:
+        sys.exit(1)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        current = os.fstat(fd)
+        if current != info or info.st_uid or info.st_gid or info.st_mode & 0o022:
+            sys.exit(1)
+        data = stream.read(limit + 1)
+    if len(data) != info.st_size:
+        sys.exit(1)
+    value = json.loads(data.decode('utf-8'), object_pairs_hook=unique, parse_constant=sys.exit)
+    if not isinstance(value, dict):
+        sys.exit(1)
+    return value
+
+
+try:
+    os.lstat('/etc/dual-policy/rollback-halted')
+except FileNotFoundError:
+    pass
+else:
+    sys.exit(1)
+policy = record('policy.json', 1048576)
+if policy is not None and policy.get('mode') != 'legacy':
+    sys.exit(1)
+fence = record('migration-fence', 65536)
+if fence is not None:
+    with open('/proc/sys/kernel/random/boot_id') as stream:
+        boot = stream.read().strip()
+    old = fence.get('boot_id')
+    pattern = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+    if not re.fullmatch(pattern, boot) or not re.fullmatch(pattern, old) or old == boot:
+        sys.exit(1)
+PY
+}
+
+_boot_input_chain() {
+	cat <<'INPUT'
+    chain early_input {
+        type filter hook input priority -4; policy accept;
+        iifname "br-lan" fib daddr type local tcp dport { 7890-7892, 7895-7896, 10800, 10808, 17901-17929, 18081-18083 } reject with tcp reset
+        iifname "br-lan" fib daddr type local udp dport { 7890-7892, 10808, 17901-17929, 18081-18083 } reject
+    }
+INPUT
+}
+
+# Use the same template for installation and ordered readback. The last
+# forward rule identifies our table even if the input chain disappears.
+_boot_render_guard() {
+	local owner='' input=''
 	case "$1" in
-	first) op=destroy ;;
-	missing) op=create ;;
+	dual | forward)
+		owner=' comment "surflare-dual-boot"'
+		if [ "$1" = dual ]; then
+			input=$(_boot_input_chain) || return 1
+		fi
+		;;
+	legacy) ;;
 	*) return 1 ;;
 	esac
-	if ! nft -f - <<NFTEOF; then
-$op table inet surflare_boot_lock
+	# Keep both tailnet management exceptions before the final reject.
+	cat <<NFTEOF
 table inet surflare_boot_lock {
     chain forward {
         type filter hook forward priority -200; policy accept;
         ct state established,related accept
         iifname "br-lan" oifname "br-lan" accept
-        iifname "br-lan" ip daddr {
-            10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16,
-            172.16.0.0/12, 192.168.0.0/16
-        } accept
-        # Tailscale for z66 (.12) and W1 (.10).  This window blocks CN too,
-        # not just overseas, so without these the relay and the control plane
-        # are unreachable for up to 120s after a boot -- and the tailnet is
-        # the only way in when the proxy is down.  Same addresses as
-        # derp_asia / ts_control in surflare-lan-tproxy.nft.
+        iifname "br-lan" ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } accept
         iifname "br-lan" ip saddr { 192.168.100.10, 192.168.100.12 } ip daddr 101.132.101.215 accept
         iifname "br-lan" ip saddr { 192.168.100.10, 192.168.100.12 } ip daddr 192.200.0.0/24 accept
-        iifname "br-lan" ip6 daddr { ::1/128, fe80::/10, fc00::/7 } accept
+        iifname "br-lan" ip6 daddr { ::1, fc00::/7, fe80::/10 } accept
         iifname "br-lan" ip daddr 255.255.255.255 accept
         iifname "br-lan" ip daddr 224.0.0.0/4 accept
         iifname "br-lan" ip6 daddr ff00::/8 accept
-        iifname "br-lan" reject with icmp host-unreachable
+        iifname "br-lan" reject with icmp host-unreachable$owner
     }
+$input
 }
 NFTEOF
+}
+
+# nft -y prints numeric priorities. Ignore indentation and blank lines,
+# not a different hook, an earlier accept or a changed set of ports.
+_boot_lines() {
+	LC_ALL=C awk 'NF { sub(/^[[:space:]]+/, ""); print }'
+}
+
+_boot_read_guard() {
+	local live
+	live=$(nft -y list table inet surflare_boot_lock) || return 1
+	[ -n "$live" ] || return 1
+	printf '%s\n' "$live" | _boot_lines
+}
+
+_boot_expected_guard() {
+	local rules
+	rules=$(_boot_render_guard "$1") || return 1
+	printf '%s\n' "$rules" | _boot_lines
+}
+
+_boot_check_guard() {
+	local live full forward input
+	live=$(_boot_read_guard) || return 1
+	full=$(_boot_expected_guard "$1") || return 1
+	[ -n "$live" ] || return 1
+	[ "$live" = "$full" ] && return 0
+	[ "$1" = dual ] && [ "$2" = repair ] || return 1
+
+	# Only repair an exact forward-only remainder. A competing create
+	# aborts this batch rather than appending to someone else's chain.
+	forward=$(_boot_expected_guard forward) || return 1
+	[ "$live" = "$forward" ] || return 1
+	input=$(_boot_input_chain) || return 1
+	nft -f - <<EOF || return 1
+create chain inet surflare_boot_lock ${input#*chain }
+EOF
+	live=$(_boot_read_guard) || return 1
+	[ "$live" = "$full" ]
+}
+
+# The create is exclusive. A competing table must survive a lost race.
+_boot_install_guard() {
+	local owner=dual rules
+	case "$1" in
+	first)
+		if _boot_legacy_owner; then owner=legacy; fi
+		;;
+	missing)
+		case "$2" in legacy | dual) owner="$2" ;; *) return 1 ;; esac
+		;;
+	*) return 1 ;;
+	esac
+	rules=$(_boot_render_guard "$owner") || return 1
+	if ! nft -f - <<EOF; then
+create table inet surflare_boot_lock
+$rules
+EOF
 		logger -t surflare-bootlock "ERROR: failed to arm boot lock"
 		return 1
 	fi
-	if ! nft list chain inet surflare_boot_lock forward >/dev/null; then
+	if ! _boot_check_guard "$owner" verify; then
 		logger -t surflare-bootlock "ERROR: cannot read back boot guard"
 		return 1
 	fi
@@ -265,31 +403,48 @@ _boot_killswitch_present() {
 		nft list chain inet killswitch output 2>/dev/null | grep -q 'reject'
 }
 
+# Only a complete inventory can distinguish an absent table from a read error.
+_boot_guard_presence() {
+	local tables
+	tables=$(nft -j list tables inet) || return 1
+	printf '%s\n' "$tables" | jq -ser '
+		if length != 1 then error("invalid table inventory") else .[0].nftables end |
+		if type == "array" and .[0].metainfo.json_schema_version == 1 and
+		    all(.[1:][]; keys == ["table"] and .table.family == "inet" and
+		        (.table.name | type == "string" and length > 0))
+		then map(select(.table.name == "surflare_boot_lock")) | length
+		else error("invalid table inventory") end |
+		if . > 1 then error("duplicate table") else . end'
+}
+
 _boot_restore_missing_guard() {
-	local state="$1" identity="$2" tick arm id armed deadline tables present
+	local state="$1" identity="$2" tick arm id armed deadline present
 	tick=$(_boot_ticks) || return 1
 	arm=$(_boot_load_arm "$state" "$identity" "$tick") || return 1
 	read -r id armed deadline <<EOF
 $arm
 EOF
-	_boot_release_tick "$state" "$id" "$armed" "$deadline" >/dev/null && return 0
-	tables=$(nft -j list tables inet) || return 1
-	present=$(printf '%s\n' "$tables" | jq -er '
-		.nftables | arrays |
-		if all(.[]; has("metainfo") or
-		    (.table.family == "inet" and (.table.name | type) == "string"))
-		then map(select(.table.name == "surflare_boot_lock")) | length
-		else error("invalid table inventory") end') || return 1
+	local owner=dual
+	if _boot_legacy_owner; then
+		owner=legacy
+		_boot_release_tick "$state" "$id" "$armed" "$deadline" >/dev/null && return 0
+	elif [ -e /run/dual-policy/boot-handoff.json ] || [ -L /run/dual-policy/boot-handoff.json ]; then
+		# Only the controller can validate its release and decide to rearm.
+		return 1
+	fi
+	present=$(_boot_guard_presence) || return 1
 	case "$present" in
-	1) nft list chain inet surflare_boot_lock forward >/dev/null ;;
+	1)
+		_boot_check_guard "$owner" repair
+		;;
 	0)
 		# A handoff that already happened must not be undone: with the real
 		# killswitch armed, recreating the guard would silently re-block the LAN.
-		if _boot_killswitch_present; then
+		if [ "$owner" = legacy ] && _boot_killswitch_present; then
 			logger -t surflare-bootlock "Boot guard absent with killswitch armed; not re-arming"
 			return 0
 		fi
-		_boot_install_guard missing || return 1
+		_boot_install_guard missing "$owner" || return 1
 		logger -t surflare-bootlock "Missing boot guard restored; handoff unverified"
 		;;
 	*) return 1 ;;
@@ -362,6 +517,9 @@ _boot_arm_locked() {
 		if [ ! -d "$state" ]; then
 			logger -t surflare-bootlock "ERROR: cannot create the boot state directory"
 			return 1
+		fi
+		if ! _boot_legacy_owner; then
+			_boot_restore_missing_guard "$state" "$identity" || return 1
 		fi
 		_boot_schedule "$state" "$identity"
 		return $?

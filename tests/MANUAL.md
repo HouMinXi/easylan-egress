@@ -49,6 +49,10 @@ The separate `--primaries` option runs `xray_primaries.py` under the same isolat
 It also checks the opt-in dual service with the pinned OpenWrt shell fixture and a substitute service bus.
 It does not install or restart a host service.
 
+Use `--boot` separately to run `xray_boot_guard.py` in the private network.
+It checks the startup firewall and the legacy handoff with real proxy listeners.
+This test does not start the controller or a host service.
+
 ## DNS native mutation adapter
 
 `test_dns_transition_mutation.py` exposes the same eighty-eight namespace cases as

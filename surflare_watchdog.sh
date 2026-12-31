@@ -5103,9 +5103,7 @@ NFTEOF
 	fi
 
 	# Publish the boot handoff under the policy lock, as in _install_killswitch.
-	if _release_boot_guard; then
-		log "Boot lock removed: killswitch output reinstalled"
-	else
+	if ! _release_boot_guard 'Boot lock removed: killswitch output reinstalled'; then
 		if nft list table inet surflare_boot_lock >/dev/null 2>&1; then
 			log "WARN: boot lock still present after destroy attempt"
 		else
@@ -5179,14 +5177,23 @@ _killswitch_needs_install() {
 	return 1
 }
 
-# Release the boot guard and publish the handoff in one locked batch. The
-# deadline alarm only reads these records: without a completion record the next
-# reconcile would put the guard back after a successful handoff.
+# The owner check shares the installed boot policy. Keep the init script's
+# variables and functions out of the long-lived watchdog shell.
+_watchdog_owns_boot() (
+	[ "${PLATFORM:-}" = router ] || return 0
+	[ -f /etc/init.d/surflare-bootlock ] || return 1
+	. /etc/init.d/surflare-bootlock || return 1
+	_boot_legacy_owner
+)
+
+# The deadline alarm only reads the record. Publish it under the same
+# lock as the release so that reconciliation cannot undo the handoff.
 #
 # This runs in the watchdog's own shell rather than through nft_apply_locked:
 # that helper execs its command, so it cannot run a shell function, and the
 # release has to stay in the shell that owns the killswitch install.
 _release_boot_guard() {
+	_watchdog_owns_boot || return 0
 	[ -e /proc/self/fd/8 ] && return 70
 	# Refuse special files and probe with a regular builtin: on ash, a failed
 	# redirect on exec (a special builtin) ends this shell instead of returning.
@@ -5194,13 +5201,16 @@ _release_boot_guard() {
 	[ ! -L "$NFT_LOCK_FILE" ] || return 70
 	true 2>/dev/null >>"$NFT_LOCK_FILE" || return 70
 	exec 8>>"$NFT_LOCK_FILE" || return 70
-	_boot_release_locked
+	_boot_release_locked "$@"
 	_rc=$?
 	exec 8>&-
 	return "$_rc"
 }
 
 _boot_release_locked() {
+	local notice="${1:-}" present=0 state=/run/surflare-bootlock
+	local identity arm id armed deadline released publish=0
+	_watchdog_owns_boot || return 0
 	_tries=0
 	while :; do
 		_rc=0
@@ -5211,41 +5221,48 @@ _boot_release_locked() {
 		[ "$_tries" -ge 5 ] && return 75
 		sleep 1
 	done
-	state=/run/surflare-bootlock
-	if [ ! -d "$state" ]; then
-		# No armed boot guard: nothing to publish. Remove a stale table only.
-		nft list table inet surflare_boot_lock >/dev/null 2>&1 || return 0
-		nft destroy table inet surflare_boot_lock 2>/dev/null || return 1
-		return 0
-	fi
-	. /etc/init.d/surflare-bootlock || return 1
-	IFS= read -r identity </proc/sys/kernel/random/boot_id || return 1
-	[ -n "$identity" ] || return 1
-	arm=$(_boot_load_arm "$state" "$identity" "$(_boot_ticks)") || return 1
-	set -- $arm
-	id=$1
-	armed=$2
-	deadline=$3
-	# A completed handoff keeps its first release timestamp: a later killswitch
-	# reinstall must not move it and flip the deadline verdict.
-	if _boot_release_tick "$state" "$id" "$armed" "$deadline" >/dev/null 2>&1; then
-		if nft list table inet surflare_boot_lock >/dev/null 2>&1; then
-			nft destroy table inet surflare_boot_lock || return 1
+	# A transition can take ownership while flock waits.
+	_watchdog_owns_boot || return 0
+	if [ "${PLATFORM:-}" = router ] || [ -d "$state" ]; then
+		. /etc/init.d/surflare-bootlock || return 1
+		present=$(_boot_guard_presence) || return 1
+		if [ "$present" = 1 ]; then
+			# A legacy policy alone cannot transfer the controller's table.
+			_boot_check_guard legacy verify || return 1
 		fi
-		return 0
+	elif nft list table inet surflare_boot_lock >/dev/null 2>&1; then
+		present=1
 	fi
-	if nft list table inet surflare_boot_lock >/dev/null 2>&1; then
+	if [ -d "$state" ]; then
+		IFS= read -r identity </proc/sys/kernel/random/boot_id || return 1
+		[ -n "$identity" ] || return 1
+		arm=$(_boot_load_arm "$state" "$identity" "$(_boot_ticks)") || return 1
+		read -r id armed deadline <<<"$arm"
+		# A retry must not move the first release across the deadline.
+		_boot_release_tick "$state" "$id" "$armed" "$deadline" >/dev/null 2>&1 || publish=1
+	fi
+	if [ "$present" = 1 ]; then
 		nft destroy table inet surflare_boot_lock || return 1
+		if [ "${PLATFORM:-}" = router ]; then
+			[ "$(_boot_guard_presence)" = 0 ] || return 1
+		fi
 	fi
-	released=$(_boot_ticks) || return 1
-	(umask 077 && printf '%s %s %s %s\n' "$id" "$armed" "$deadline" "$released" >"$state/complete.new" &&
-		mv "$state/complete.new" "$state/complete") || return 1
+	if [ "$publish" = 1 ]; then
+		released=$(_boot_ticks) || return 1
+		(umask 077 && printf '%s %s %s %s\n' "$id" "$armed" "$deadline" "$released" >"$state/complete.new" &&
+			mv "$state/complete.new" "$state/complete") || return 1
+	fi
+	if [ "$present" = 1 ] && [ -n "$notice" ]; then
+		log "$notice"
+	fi
+	return 0
 }
 
 # Only the cold action can create an arm. A daemon restart must keep its
 # identity and deadline, even when it has to put the guard back.
 _reconcile_cold_guard() {
 	[ "$PLATFORM" = router ] || return 0
+	_watchdog_owns_boot || return 0
 	# Before the first early-boot arm there is no guard to restore and no
 	# original deadline to check: stay quiet instead of logging every loop.
 	[ -d /run/surflare-bootlock ] || return 0
@@ -5259,6 +5276,7 @@ _reconcile_cold_guard() {
 	fi
 	nft_apply_locked "reconcile cold guard" busybox ash -c '
 		. /etc/init.d/surflare-bootlock || exit 1
+		_boot_legacy_owner || exit 0
 		IFS= read -r id </proc/sys/kernel/random/boot_id || exit 1
 		[ -n "$id" ] || exit 1
 		state=/run/surflare-bootlock
@@ -5267,11 +5285,12 @@ _reconcile_cold_guard() {
 		_boot_schedule "$state" "$id" || rc=1
 		exit "$rc"
 	' 9>&- 200>&- || return 1
+	_watchdog_owns_boot || return 0
 	# Finish an interrupted handoff. With the real killswitch armed the guard
 	# must stay gone, and exactly one completion record must exist; the release
 	# takes the lock itself, so it cannot run inside the locked subshell above.
-	if nft list chain inet killswitch forward 2>/dev/null | grep -q 'reject' &&
-		nft list chain inet killswitch output 2>/dev/null | grep -q 'reject'; then
+	# The locked recovery worker sources the same two-chain check.
+	if (. /etc/init.d/surflare-bootlock && _boot_killswitch_present); then
 		if nft list table inet surflare_boot_lock >/dev/null 2>&1 ||
 			[ ! -f /run/surflare-bootlock/complete ]; then
 			_release_boot_guard || return 1
@@ -5653,9 +5672,7 @@ NFTEOF
 
 	# Remove boot-time lockdown now that killswitch is armed, and publish the
 	# release under the policy lock so the deadline check can verify it.
-	if _release_boot_guard; then
-		log "Boot lock removed: killswitch now armed"
-	else
+	if ! _release_boot_guard 'Boot lock removed: killswitch now armed'; then
 		if nft list table inet surflare_boot_lock >/dev/null 2>&1; then
 			log "WARN: boot lock still present after destroy attempt"
 		else

@@ -60,7 +60,7 @@ Kernel packet filtering divides across seven core routing and firewall tables (a
 | `sw_lan_tproxy` | `inet` (`mangle - 10`) | Watchdog + `20-surflare-lan-tproxy` + `zoro-exit` | Classifies `br-lan` traffic into direct returns, `:7895` (`0x2`), `:10800` (`0x1`) or `surflare-retired` reset, and QUIC/IPv6 resets |
 | `surflare` | `inet` (`route -150`; `priority mangle` on `route`/`filter` chains in `retired` mode) | Watchdog + `zoro-exit` | Routes router-originated outbound packets to table `100` (`0x1`) or table `101` (`0x2`) and supplies the `retired` output substrate |
 | `killswitch` | `inet` (`filter -10` fwd, `filter +20` out) | Watchdog + `zoro-exit` | Drops unexempted router `output` traffic during outages and enforces mirror-set checks on `forward` |
-| `surflare_boot_lock` | `inet` (`forward -200`) | `surflare-bootlock` (`START=18`) | Locks non-LAN forwarding during early boot before `firewall` and the watchdog initialize |
+| `surflare_boot_lock` | `inet` (`forward -200`, dual `input -4`) | `surflare-bootlock` (`START=18`) | Restricts forwarding during boot. Dual mode also blocks local proxy ports until handoff. |
 | `dns_enforce` | `ip` for `surflare`, `inet` for `retired` (`mangle -20`) | Watchdog | Allows local router DNS and per-family bypass sets (`@vpn_bypass`, plus `@vpn_bypass6` in `retired`); rejects other LAN port `53` queries with `icmp` or dual-stack `icmpx` port-unreachable |
 | `cn_dns_direct` | `inet` (`route -160`) | Watchdog | Marks domestic upstream DNS over TLS (DoT) and DNS over HTTPS (DoH) queries to six Chinese DNS anycasts with `0xff` so SmartDNS bypasses tunnels |
 | `fw4` | `inet` (`srcnat_wan`) | OpenWrt `firewall4` | Supplies WAN Network Address Translation (NAT) masquerading for returned domestic and bypass flows; health-checked every `300s` with `firewall reload` first and `firewall restart` fallback |
@@ -151,7 +151,17 @@ See [Operations, Atomic Deployment, and Constraints](docs/operations-and-deploym
 
 ## Verification, Lock Coverage, and Formatting Contracts
 
-`tests/test_nft_inventory.py` and `scripts/check-nft-locked-writes.sh` compare enrolled command sites with the source and the counts documented here. `on`, `off`, and `ensure` in `/usr/bin/zoro-exit` share `/var/lock/zoro-exit.lock` with six daemon call sites through `nft_apply_locked`. CLI contention is bounded by each command's lock wait policy and then exits `4` (`ensure` prints `health=busy`; `on` and `off` log the contention without that field). DNS fallback cleanup holds that lock across listing and deletion. Of the 113 enrolled sites in `scripts/nft-write-sites.json`, six are wrapped by `nft_apply_locked`; the other 107 break down as 40 table/chain/set writes, 34 rule writes, 12 element updates, 18 `nft -f` batch loads and 3 other commands. Within those 107 sites, 11 wrapper calls use a variable argument list or `timeout`; this overlapping count is not an additional category. Enrollment detects source drift, not lock ownership: separate runtime tests check the locks.
+`tests/test_nft_inventory.py` and `scripts/check-nft-locked-writes.sh` compare enrolled command sites with the source and the counts documented here. `on`, `off`, and `ensure` in `/usr/bin/zoro-exit` share `/var/lock/zoro-exit.lock` with six daemon call sites through `nft_apply_locked`. Each command waits up to its lock deadline and exits with code `4` on contention. `ensure` prints `health=busy`; `on` and `off` log the contention without that field. DNS fallback cleanup holds the lock across listing and deletion.
+
+Of the 111 enrolled sites in `scripts/nft-write-sites.json`, six call `nft_apply_locked`. The other 105 break down as follows:
+
+- 38 table/chain/set writes
+- 34 rule writes
+- 12 element updates
+- 18 `nft -f` batch loads
+- 3 other commands
+
+These totals include 11 wrapper calls that use a variable argument list or `timeout`. Enrollment detects source drift. Separate runtime tests check lock ownership.
 
 Three outcomes during DNS fallback cleanup increment a deferred tick counter stored in `/run/surflare_dns_cleanup_defer` instead of an in-memory shell variable (`connect_vpn` runs in a subshell whose state clears on exit): lock setup failure (exit `70`), contention (exit `75`), or missing `flock` (exit `126` or `127`). When the count reaches `_DNS_CLEANUP_MAX_DEFERRALS (default 3)` and the first deferral is at least `_DNS_CLEANUP_MIN_DEFER_SECS (default 60)` old, the next attempt cleans without holding the lock and logs the escalation. A successful cleanup removes `/run/surflare_dns_cleanup_defer`. For Zoro service shutdown failures, `zoro-exit off` exits `5` with `reason=service-stop-failed`.
 

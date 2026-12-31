@@ -60,7 +60,7 @@
 58	tests/test_ded_pin_retry.sh
 37	tests/test_dedicated_conf_node.sh
 51	tests/test_deploy_refuse.sh
-21	tests/test_derp_own_ip.sh
+19	tests/test_derp_own_ip.sh
 40	tests/test_drop_init_backups.sh
 149	tests/test_dual_threshold.sh
 44	tests/test_dwell_storm.sh

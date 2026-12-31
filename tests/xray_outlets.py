@@ -105,8 +105,20 @@ def stop(child):
         raise
 
 
+def descriptor_targets(pid):
+    targets = set()
+    for fd in Path(f'/proc/{pid}/fd').iterdir():
+        try:
+            targets.add(os.readlink(fd))
+        except FileNotFoundError:
+            # An accepted connection may close during the scan. The caller
+            # still has to match the listening socket itself.
+            continue
+    return targets
+
+
 def listeners(child):
-    sockets = {os.readlink(f) for f in Path(f'/proc/{child.pid}/fd').iterdir() if f.exists()}
+    sockets = descriptor_targets(child.pid)
     rows = Path('/proc/net/tcp').read_text().splitlines()[1:]
     return {int(r[1].split(':')[1], 16) for r in map(str.split, rows)
             if r[3] == '0A' and f'socket:[{r[9]}]' in sockets}
@@ -174,7 +186,7 @@ class Outlets(unittest.TestCase):
     def stamp(self, port):
         proc, = (p for p, ports in self.instances if port in ports)
         self.assertIsNone(proc.poll())
-        inodes = {os.readlink(f) for f in Path(f'/proc/{proc.pid}/fd').iterdir() if f.exists()}
+        inodes = descriptor_targets(proc.pid)
         rows = Path('/proc/net/tcp').read_text().splitlines()[1:]
         inode, = (r[9] for r in map(str.split, rows) if r[3] == '0A'
                   and int(r[1].split(':')[1], 16) == port and f'socket:[{r[9]}]' in inodes)

@@ -87,6 +87,7 @@ print(len(sets[0].get("elem", [])) if sets else "no-set")
 
 SC=$(mktemp -d) || exit 1
 mkdir -p /etc/surflare /etc/init.d /var/lock /run/surflare /work/bin "$SC/output"
+ln -s /repo/router/services/procd/surflare-bootlock /etc/init.d/surflare-bootlock
 : >/dev/kmsg
 printf 'DISTRIB_ID=OpenWrt\n' >/etc/openwrt_release
 printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n' >/etc/passwd
@@ -321,12 +322,7 @@ PYEOF
 }
 
 # --- Case 1: Cold boot + bootlock handoff + stamp clearing ----------------
-nft -f - <<'NFTEOF'
-table inet surflare_boot_lock {
-	chain forward { type filter hook forward priority filter; policy drop; }
-	chain output { type filter hook output priority filter; policy drop; }
-}
-NFTEOF
+bash -c '. /etc/init.d/surflare-bootlock && _boot_install_guard first' || exit 1
 
 # Pre-seed a fresh <300s restore stamp and stale storm_cool_until; startup must clear both.
 date +%s >/run/surflare/zoro_mode_restore.stamp
@@ -1565,12 +1561,7 @@ fi
 # Seed partial killswitch (missing output chain), bootlock, active tables, storm_cool_until, and a fresh restore stamp.
 bash -c '. "$1/wd_r3_helpers.sh"; . /repo/surflare_watchdog.sh --source-only; log() { :; }; nft_apply_locked() { shift; "$@"; }; _install_killswitch' _ "$SC"
 nft delete chain inet killswitch output
-nft -f - <<'NFTEOF'
-table inet surflare_boot_lock {
-	chain forward { type filter hook forward priority filter; policy drop; }
-	chain output { type filter hook output priority filter; policy drop; }
-}
-NFTEOF
+bash -c '. /etc/init.d/surflare-bootlock && _boot_install_guard first' || exit 1
 nft delete table inet sw_lan_tproxy 2>/dev/null || true
 nft delete table inet surflare 2>/dev/null || true
 nft -f /etc/surflare-lan-tproxy.nft
@@ -1746,7 +1737,6 @@ nft delete table inet killswitch 2>/dev/null || true
 nft add table inet killswitch
 rm -rf /run/surflare-bootlock
 mkdir -p /etc/rc.d /etc/init.d /var/lock
-ln -sf /repo/router/services/procd/surflare-bootlock /etc/init.d/surflare-bootlock
 ln -sf ../init.d/surflare-bootlock /etc/rc.d/S18surflare-bootlock
 : >/var/lock/zoro-exit.lock
 
