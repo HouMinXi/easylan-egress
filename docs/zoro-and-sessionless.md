@@ -353,7 +353,37 @@ The service owner must remove any old expiry table under verified protection bef
 
 The [listener worker](../router/lib/primary_listeners.py) checks two router rule mode services before startup.
 It does not change the single-exit service, laptop mode or router global mode.
-The installer does not activate this worker.
+The installer does not activate this worker or the [dual service template](../router/services/procd/dual-primary).
+
+The dual release requires two regular copies of the template at the canonical paths below.
+Do not replace the standalone service on a running router.
+
+- `/etc/init.d/zoro-xray`: start link `S96zoro-xray` and interface `wan`.
+- `/etc/init.d/dmit-xray`: start link `S97dmit-xray` and interface `lan`.
+
+Run `enable` and `disable` only through the service files in `/etc/init.d/`.
+The template rejects these actions through the links in `/etc/rc.d/`.
+
+The links set the boot order. In dual mode, boot and reload exit before the service manager opens a definition.
+This also applies when the controller lock is free.
+An empty replacement can remove a live instance.
+
+The worker calls start for each required primary to publish `instance1` and its interface trigger.
+The controller must reconcile missing services. A trigger alone cannot start either primary.
+
+The worker sets `DUAL_PRIMARY_START` to the chosen name for the start helper only.
+This selector prevents accidental starts. It does not authenticate a privileged caller or prove that protection is active.
+The controller must verify its caller and the protection rules.
+
+Verify the installed units before use. Do not mix standalone and dual units.
+
+The template rejects plain start, restart and trace. Stop and shutdown remain service manager operations.
+After publication, the service manager can restart a failed instance. Verify its new identity before use.
+
+Before a Zoro start, the controller must set `/etc/zoro-exit.requested` to the exact bytes `on\n`.
+Use a regular file with one link, owner and group zero and mode `0644`.
+The Zoro helper uses `/usr/bin/python3` to check this file.
+The DMIT service does not read this file.
 
 Use one `PrimaryListeners(policy)` object with the approved `LocalOutlets` inventory and one native pin per exit.
 Keep its configuration unchanged. Do not reuse the object across controller restarts.
@@ -425,8 +455,13 @@ Run the primary service checks separately under the same limits:
 timeout -k 5s 60s python3 -IBS tests/run_xray_outlets.py --primaries /path/to/xray
 ```
 
+The primary suite needs BusyBox with the ash shell at `/usr/bin/busybox`.
+It also uses `basename`, `readlink`, `ln`, `env`, `flock` and `tr` in `/usr/bin`.
+
 These tests use real Xray processes and two private receivers.
-Test substitutes record the service commands and supply the service status. They do not test the OpenWrt service manager.
+The boot checks run the pinned OpenWrt shell scripts and record service definitions on a substitute bus.
+The test starts both commands from these definitions. The bus reports the resulting process identifiers.
+This does not test the service manager daemon or its restart behavior.
 
 The launcher requires private namespaces, an empty firewall and no default route before it creates a test network.
 It uses the system libraries in `/usr/lib64`. The two tunnel entries use local stand-ins.

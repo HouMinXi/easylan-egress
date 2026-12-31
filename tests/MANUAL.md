@@ -46,6 +46,9 @@ Follow the [isolated verification instructions](../docs/zoro-and-sessionless.md#
 Use `tests/run_xray_outlets.py` from the repository root. Do not start the test module directly.
 The separate `--primaries` option runs `xray_primaries.py` under the same isolation checks.
 
+It also checks the opt-in dual service with the pinned OpenWrt shell fixture and a substitute service bus.
+It does not install or restart a host service.
+
 ## DNS native mutation adapter
 
 `test_dns_transition_mutation.py` exposes the same eighty-eight namespace cases as

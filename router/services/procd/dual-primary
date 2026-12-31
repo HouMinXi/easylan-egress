@@ -1,0 +1,73 @@
+#!/bin/sh /etc/rc.common
+# shellcheck shell=ash
+# shellcheck disable=SC2034  # rc.common consumes START, STOP and USE_PROCD.
+STOP=10
+USE_PROCD=1
+
+# The dual release supplies a regular copy under each canonical service name.
+case "${initscript:-}" in
+/etc/init.d/zoro-xray | /etc/rc.d/S96zoro-xray | /etc/rc.d/K10zoro-xray)
+	START=96
+	primary=zoro
+	interface=wan
+	;;
+/etc/init.d/dmit-xray | /etc/rc.d/S97dmit-xray | /etc/rc.d/K10dmit-xray)
+	START=97
+	primary=dmit
+	interface=lan
+	;;
+*) exit 1 ;;
+esac
+
+# Refuse before rc.common opens a service. Returning from start_service
+# without an instance still publishes an empty replacement definition.
+case "${action:-}" in
+boot | reload) exit 0 ;;
+start | enable | disable)
+	# rc.common uses the script basename to create and remove boot links.
+	[ "$initscript" = "/etc/init.d/$primary-xray" ] || exit 1
+	;;
+stop | shutdown | enabled) ;;
+running | status | info | depends | help) ;;
+*) exit 1 ;;
+esac
+
+if [ "$action" = start ]; then
+	[ "${DUAL_PRIMARY_START:-}" = "$primary" ] || exit 1
+	[ "$#" -eq 0 ] || exit 1
+	unset DUAL_PRIMARY_START
+	if [ "$primary" = zoro ]; then
+		/usr/bin/python3 -IBS -c '
+import os, stat, sys
+try:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open("/etc/zoro-exit.requested", flags)
+    info = os.fstat(fd)
+    valid = (stat.S_ISREG(info.st_mode) and info.st_size == 3
+             and stat.S_IMODE(info.st_mode) == 0o644
+             and info.st_uid == info.st_gid == 0 and info.st_nlink == 1
+             and os.read(fd, 4) == b"on\n")
+except OSError:
+    valid = False
+sys.exit(0 if valid else 1)
+' || exit 1
+	fi
+fi
+
+start_service() {
+	config="/etc/$primary-n100-primary.json"
+	procd_open_instance instance1
+	procd_set_param command /usr/local/bin/xray run -config "$config"
+	if [ "$primary" = dmit ]; then
+		procd_set_param file "$config"
+	fi
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_interface_trigger 'interface.*' "$interface" \
+		"/etc/init.d/$primary-xray" reload
+}

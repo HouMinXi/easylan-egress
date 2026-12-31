@@ -1,6 +1,10 @@
 """Check joint service startup in the private outlet launcher, never on a router."""
 
+import base64
 from contextlib import ExitStack
+import fcntl
+import hashlib
+import io
 from ipaddress import IPv4Address
 import json
 import os
@@ -9,6 +13,7 @@ import runpy
 import secrets
 import subprocess
 import socket
+import tarfile
 import time
 import unittest
 from unittest.mock import patch
@@ -60,8 +65,14 @@ class Primaries(unittest.TestCase):
         # Return the service manager's recorded instance, not a PID inferred
         # from a matching process name or from the candidate's socket table.
         bus = Path('/usr/bin/ubus')
-        bus.write_text('#!/usr/bin/python3 -I\nimport json,sys\nfrom pathlib import Path\n'
-                       'assert sys.argv[1:4] == ["call", "service", "list"]\n'
+        bus.write_text('#!/usr/bin/python3 -I\nimport json,os,runpy,sys\nfrom pathlib import Path\n'
+                       'if sys.argv[1:4] != ["call", "service", "list"]:\n'
+                       '    os.environ["UBUS_LOG"] = "/run/publications"\n'
+                       '    runpy.run_path("/lab/ubus", run_name="__main__")\n'
+                       '    if Path("/run/reject-set").exists():\n'
+                       '        Path("/run/reject-set").write_text(sys.argv[3])\n'
+                       '        raise SystemExit(1)\n'
+                       '    raise SystemExit(0)\n'
                        'unit = json.loads(sys.argv[4])["name"]\n'
                        'print(Path("/run", unit).read_text())\n')
         bus.chmod(0o755)
@@ -96,7 +107,10 @@ class Primaries(unittest.TestCase):
         self.status(name, {name + '-xray': {'instances': {'instance1': dict(running=True, pid=pid)}}})
 
     def xray(self, path):
-        child = subprocess.Popen([XRAY, 'run', '-config', str(path)], stdin=subprocess.DEVNULL,
+        return self.launch_command([XRAY, 'run', '-config', str(path)])
+
+    def launch_command(self, argv):
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  env={'GOMAXPROCS': '1'})
         self.stack.callback(lab['stop'], child)
@@ -148,6 +162,301 @@ class Primaries(unittest.TestCase):
             peer = self.xray(route)
             self.wait_for(peer, {dest['port']})
         return paths
+
+    def install_units(self):
+        self.assertEqual(lab['namespaces'](), globals()['private_ns'])
+        archive = base64.b64decode(Path('/lab/upstream.tar.base64').read_bytes())
+        self.assertEqual(hashlib.sha256(archive).hexdigest(),
+                         '6beb1f2c7b418cf4735526950a71d4fd6a1e3e437bafd27f4fb666aeb262e678')
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            for name in ('etc/rc.common', 'lib/functions.sh', 'lib/functions/service.sh',
+                         'lib/functions/procd.sh', 'usr/share/libubox/jshn.sh'):
+                target = Path('/', name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(tar.extractfile(name).read())
+        for name in ('jshn', 'logger'):
+            tool = Path('/usr/bin', name)
+            tool.write_bytes(Path('/lab', name).read_bytes())
+            tool.chmod(0o755)
+        for directory in ('/var/lock', '/etc/rc.d'):
+            Path(directory).mkdir(parents=True, exist_ok=True)
+        self.log = Path('/run/publications')
+        self.log.write_bytes(b'')
+        self.hint = Path('/etc/zoro-exit.requested')
+        self.hint.write_bytes(b'on\n')
+        self.hint.chmod(0o644)
+        self.addCleanup(self.hint.unlink, missing_ok=True)
+        for name in PORTS:
+            unit = Path('/etc/init.d', name + '-xray')
+            self.addCleanup(unit.write_bytes, unit.read_bytes())
+            unit.write_bytes(Path('/lab/dual-primary').read_bytes())
+
+    def invoke(self, unit, action, *, hint='', rc=0, args=()):
+        proc = subprocess.run([unit, action, *args], capture_output=True, timeout=2,
+                              env={'PATH': '/usr/bin', 'DUAL_PRIMARY_START': hint})
+        if rc != 0:
+            self.assertEqual(self.log.read_bytes(), b'', f'{action} changed service before refusal')
+        self.assertEqual(proc.returncode, rc, (unit, action, proc.stderr))
+
+    def publications(self):
+        records = [json.loads(line) for line in self.log.read_bytes().splitlines()]
+        for record in records:
+            self.assertEqual(record['args'], ['call', 'service', 'set'], 'unexpected bus operation')
+        return [r['payload'] for r in records]
+
+    def test_legacy_registration(self):
+        self.install_units()
+        unit = Path('/etc/init.d/zoro-xray')
+        unit.write_bytes(Path('/lab/zoro-xray').read_bytes())
+        for index, action in enumerate(('boot', 'reload', 'start'), 1):
+            self.invoke(unit, action)
+            rows = self.publications()
+            self.assertEqual(len(rows), index, 'legacy service did not publish')
+            instance = rows[-1]['instances']['instance1']
+            self.assertEqual(instance['respawn'], ['3600', '5', '5'])
+            self.assertEqual(instance['command'], [XRAY, 'run', '-config', str(config_path('zoro'))])
+        self.hint.write_bytes(b'off\n')
+        self.invoke(unit, 'boot')
+        self.assertEqual(len(self.publications()), 4)
+        self.assertEqual(self.publications()[-1]['instances'], {})
+
+    def test_dual_early_publication(self):
+        self.install_units()
+        for name in PORTS:
+            unit = Path('/etc/init.d', name + '-xray')
+            for action in ('boot', 'reload'):
+                for hint in ('', name):
+                    with self.subTest(name=name, action=action, hint=hint):
+                        self.log.write_bytes(b'')
+                        self.invoke(unit, action, hint=hint)
+                        self.assertEqual(self.publications(), [], action + ' published before owner')
+
+    def test_dual_ordinary_start(self):
+        self.install_units()
+        for name, other in (('zoro', 'dmit'), ('dmit', 'zoro')):
+            for hint in ('', other):
+                with self.subTest(name=name, hint=hint):
+                    self.log.write_bytes(b'')
+                    self.invoke('/etc/init.d/' + name + '-xray', 'start', hint=hint, rc=1)
+                    self.assertEqual(self.publications(), [], 'unmatched start published')
+
+    def test_dual_indirect_start(self):
+        self.install_units()
+        for name in PORTS:
+            unit = '/etc/init.d/' + name + '-xray'
+            for action in ('trace', 'restart'):
+                with self.subTest(name=name, action=action):
+                    self.log.write_bytes(b'')
+                    self.invoke(unit, action, hint=name, rc=1)
+                    self.assertEqual(self.publications(), [], 'indirect start modified the service')
+
+    def test_dual_boot_links(self):
+        self.install_units()
+        for name, order in (('zoro', 96), ('dmit', 97)):
+            with self.subTest(name=name):
+                unit = Path('/etc/init.d', name + '-xray')
+                self.invoke(unit, 'enable')
+                boot = Path('/etc/rc.d', f'S{order}{unit.name}')
+                stop = Path('/etc/rc.d', 'K10' + unit.name)
+                for link in (boot, stop):
+                    self.assertTrue(link.is_symlink(), 'wrong service order')
+                    self.assertEqual(link.resolve(strict=True), unit)
+                    self.addCleanup(link.unlink)
+                self.invoke(boot, 'boot')
+                self.invoke(boot, 'boot', hint=name)
+                self.invoke(boot, 'start', hint=name, rc=1)
+                self.invoke(unit, 'start', hint=name, rc=1, args=('extra',))
+                self.assertEqual(self.publications(), [], 'boot link or partial start published')
+
+    def test_dual_link_management(self):
+        self.install_units()
+        directory = Path('/etc/rc.d')
+        remove = Path('/usr/bin/rm')
+        remove.symlink_to('busybox')
+        self.addCleanup(remove.unlink)
+
+        def links():
+            return {path.name: os.readlink(path) for path in directory.iterdir()}
+
+        for name, order in (('zoro', 96), ('dmit', 97)):
+            unit = Path('/etc/init.d', name + '-xray')
+            target = '../init.d/' + unit.name
+            expected = {f'S{order}{unit.name}': target, 'K10' + unit.name: target}
+            for link in expected:
+                for action in ('enable', 'disable'):
+                    with self.subTest(link=link, action=action), ExitStack() as cleanup:
+                        self.assertEqual(links(), {})
+                        self.log.write_bytes(b'')
+                        self.invoke(unit, 'enable')
+                        self.assertEqual(links(), expected, 'canonical enable failed')
+                        self.invoke(unit, 'enabled')
+                        # An indirect disable uses the prefixed basename in its glob.
+                        witness = directory / ('S99' + link)
+                        witness.symlink_to(target)
+                        before = links()
+                        try:
+                            self.invoke(directory / link, action, rc=1)
+                        finally:
+                            for item in directory.iterdir():
+                                cleanup.callback(item.unlink, missing_ok=True)
+                            self.assertEqual(links(), before, 'indirect action changed boot links')
+                        self.invoke(unit, 'disable')
+                        self.assertEqual(links(), {witness.name: target}, 'canonical disable failed')
+                        self.invoke(unit, 'enabled', rc=1)
+                        self.assertEqual(self.publications(), [], 'link action changed service')
+
+    def test_dual_stop_targets(self):
+        self.install_units()
+        for name in PORTS:
+            unit = Path('/etc/init.d', name + '-xray')
+            self.invoke(unit, 'enable')
+            stop = Path('/etc/rc.d', 'K10' + unit.name)
+            self.addCleanup(stop.unlink)
+            self.addCleanup(Path('/etc/rc.d', ('S96' if name == 'zoro' else 'S97') + unit.name).unlink)
+            for path, action in ((unit, 'stop'), (stop, 'shutdown')):
+                with self.subTest(name=name, action=action):
+                    self.log.write_bytes(b'')
+                    self.invoke(path, action)
+                    rows = [json.loads(line) for line in self.log.read_bytes().splitlines()]
+                    self.assertEqual(rows, [{'args': ['call', 'service', 'delete'], 'payload': {'name': unit.name}}],
+                                     'wrong stop target')
+
+    def test_dual_request_hint(self):
+        self.install_units()
+        for data in (b'off\n', b'', b'on', b'on\n\n', b'on\x00\n', b'no\n'):
+            with self.subTest(data=data):
+                self.hint.write_bytes(data)
+                self.invoke('/etc/init.d/zoro-xray', 'start', hint='zoro', rc=1)
+                self.assertEqual(self.publications(), [], 'invalid request published')
+        self.hint.unlink()
+        self.invoke('/etc/init.d/zoro-xray', 'start', hint='zoro', rc=1)
+        decoy = self.hint.with_name('decoy-on')
+        decoy.write_bytes(b'on\n')
+        decoy.chmod(0o644)
+        self.addCleanup(decoy.unlink)
+        self.hint.symlink_to(decoy)
+        self.invoke('/etc/init.d/zoro-xray', 'start', hint='zoro', rc=1)
+        self.hint.unlink()
+        self.hint.hardlink_to(decoy)
+        self.invoke('/etc/init.d/zoro-xray', 'start', hint='zoro', rc=1)
+        self.hint.unlink()
+        self.hint.write_bytes(decoy.read_bytes())
+        self.hint.chmod(0o666)
+        self.invoke('/etc/init.d/zoro-xray', 'start', hint='zoro', rc=1)
+        self.hint.unlink()
+        os.mkfifo(self.hint)
+        self.invoke('/etc/init.d/zoro-xray', 'start', hint='zoro', rc=1)
+        self.assertEqual(self.publications(), [], 'unsafe request published')
+
+    def test_dual_explicit_publication(self):
+        self.install_units()
+        with Path('/var/lock/zoro-exit.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for name, interface in (('zoro', 'wan'), ('dmit', 'lan')):
+                with self.subTest(name=name):
+                    unit = '/etc/init.d/' + name + '-xray'
+                    self.log.write_bytes(b'')
+                    self.invoke(unit, 'reload')
+                    self.assertEqual(self.publications(), [], 'locked reload published')
+                    self.request(name)
+                    rows = self.publications()
+                    self.assertEqual(len(rows), 1, 'protected start did not publish once')
+                    payload = rows[0]
+                    self.assertEqual(payload['name'], name + '-xray')
+                    trigger = ['if', ['eq', 'interface', interface], ['run_script', unit, 'reload']]
+                    self.assertEqual(payload['triggers'], [['interface.*', trigger, 1000]], 'wrong trigger')
+                    self.assertEqual(list(payload['instances']), ['instance1'])
+                    instance = payload['instances']['instance1']
+                    expected = [XRAY, 'run', '-config', str(config_path(name))]
+                    self.assertEqual(instance['command'], expected, 'wrong primary command')
+                    self.assertEqual(instance['respawn'], ['3600', '5', '0'], 'wrong dual respawn')
+                    self.assertIs(instance['stdout'], True)
+                    self.assertIs(instance['stderr'], True)
+                    if name == 'dmit':
+                        self.assertEqual(instance.get('file'), [str(config_path(name))], 'wrong watched file')
+                    with self.assertRaisesRegex(PermissionError, 'no matching service'):
+                        self.owner.verify(name)
+
+    def protect_entries(self):
+        paths = lab['Outlets']()
+        paths.client, paths.policy = self.client, self.policy
+        paths.instances, paths.expected_tables = [], {}
+        self.addCleanup(paths.doCleanups)
+        with lab['network'](self.client):
+            os.unshare(os.CLONE_NEWNET)
+            paths.reference = os.open('/proc/self/ns/net', os.O_RDONLY)
+            self.addCleanup(os.close, paths.reference)
+            self.assertEqual(socket.if_nameindex(), [(1, 'lo')])
+            self.assertFalse(lab['command']('nft', 'list', 'tables'))
+        self.assertIs(paths.arm_guard(), True)
+        self.addCleanup(lab['command'], 'nft', 'destroy', 'table', 'inet', 'dual_policy')
+        self.assertIs(paths.publish(self.policy.render(self.policy.ports, frozenset())), True)
+        self.assertEqual(paths.read_denied(), self.policy.ports)
+        return paths
+
+    def test_dual_protected_pair(self):
+        self.install_units()
+        paths = self.protect_entries()
+        lock_path = Path('/var/lock/zoro-exit.lock')
+        with lock_path.open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            children, samples = {}, {}
+            for index, name in enumerate(('zoro', 'dmit'), 1):
+                self.request(name)
+                rows = self.publications()
+                self.assertEqual(len(rows), index, 'wrong number of primary definitions')
+                self.assertEqual(rows[-1]['name'], name + '-xray')
+                argv = rows[-1]['instances']['instance1']['command']
+                self.assertEqual(argv, [XRAY, 'run', '-config', str(config_path(name))])
+                child = self.launch_command(argv)
+                self.wait_for(child, {PORTS[name][1], lab['NATIVE'][name]})
+                self.running(name, child.pid)
+                children[name] = child
+                samples[name] = self.owner.verify(name)
+                self.assertEqual(len(samples[name]), 32)
+                with self.assertRaises(ConnectionRefusedError):
+                    paths.dial(self.stack, lab['NATIVE'][name])
+                # An interface event must not replace a live definition, even
+                # if the request hint changes before the next reconcile.
+                self.hint.write_bytes(b'off\n')
+                self.invoke('/etc/init.d/' + name + '-xray', 'reload')
+                self.assertEqual(self.publications(), rows, 'reload changed live definitions')
+                with lock_path.open('a') as other, self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertNotEqual(samples['zoro'], samples['dmit'])
+            self.hint.write_bytes(b'on\n')
+            first_owner = self.owner
+            self.owner = PrimaryListeners(self.policy)
+            for name, child in children.items():
+                with self.assertRaisesRegex(PermissionError, 'no verified start'):
+                    self.owner.verify(name)
+                with self.assertRaisesRegex(PermissionError, 'no verified start'):
+                    self.request(name)
+                self.assertEqual(self.publications(), rows, 'unknown owner republished')
+                self.assertIsNone(child.poll())
+                self.assertEqual(first_owner.verify(name), samples[name], 'original primary changed')
+                with self.assertRaises(ConnectionRefusedError):
+                    paths.dial(self.stack, lab['NATIVE'][name])
+            self.assertEqual(paths.read_denied(), self.policy.ports)
+            self.assertIn('table inet dual_policy_guard', lab['command']('nft', 'list', 'tables'))
+
+    def test_dual_failed_publication(self):
+        self.install_units()
+        reject = Path('/run/reject-set')
+        reject.touch(exist_ok=False)
+        self.addCleanup(reject.unlink)
+        with Path('/var/lock/zoro-exit.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for name in PORTS:
+                reject.write_bytes(b'')
+                # A rejected service set can leave rc.common returning zero.
+                with patch.dict(os.environ, {'DUAL_PRIMARY_START': 'other', 'IPKG_INSTROOT': '/invalid'}):
+                    self.request(name)
+                self.assertEqual(len(self.publications()), 1, 'worker inherited ambient overrides')
+                self.assertEqual(reject.read_bytes(), b'set', 'failed bus call not exercised')
+                with self.assertRaisesRegex(PermissionError, 'no matching service'):
+                    self.owner.verify(name)
+                self.log.write_bytes(b'')
 
     def test_dual_traffic(self):
         paths = self.receivers()
