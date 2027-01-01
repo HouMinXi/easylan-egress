@@ -1711,7 +1711,14 @@ class SelectedExit(unittest.TestCase):
                 self.assertEqual(lines[:3], ["# dual-policy-epoch=7",
                                              "serve-expired no", f"ca-file {self.ca}"])
                 self.assertEqual(lines[-3:], pins)
-                self.assertEqual(len(lines), 13)
+                self.assertEqual(lines[10:-3], [
+                    "cache-persist no",
+                    "domain-rules /./ -no-serve-expired",
+                    "domain-rules /alpha.example/ -no-serve-expired -no-cache",
+                    "domain-rules /app.example/ -no-serve-expired -no-cache",
+                    "domain-rules /beta.example/ -no-serve-expired -no-cache",
+                ])
+                self.assertEqual(len(lines), 18)
                 self.assertTrue(data.endswith(b"\n"))
                 self.assertNotIn(b":10808", data)
                 for index, name in enumerate(("zoro", "dmit")):
@@ -1843,6 +1850,12 @@ class SelectedExit(unittest.TestCase):
                              (b"-proxy proxy_dmit", b"-proxy proxy_zoro"),
                              (b":7890 ", b":7891 "), (b"epoch=7", b"epoch=9"),
                              (b"serve-expired no", b"serve-expired yes"),
+                             (b"/alpha.example/ -no-serve-expired", b"/other.example/ -no-serve-expired"),
+                             (b" -no-serve-expired", b""),
+                             (b" -no-cache", b""),
+                             (b"domain-rules /./ -no-serve-expired\n", b""),
+                             (b"cache-persist no", b"cache-persist yes"),
+                             (b"cache-persist no\n", b""),
                              (b"-exclude-default-group ", b""),
                              (b"/alpha.example/pin_zoro", b"/alpha.example/pin_dmit"),
                              (b"-group foreign", b"-group other"),
@@ -1993,6 +2006,116 @@ class SelectedExit(unittest.TestCase):
                         other.replace(path)
                     self.assertEqual(read(), valid)
         self.assertEqual(policy.read_bytes(), b"not a policy to load here")
+
+    def dual_site(self):
+        model = self.dual_model()
+        selected = self.conf / "selected-exit.conf"
+        policy = self.conf / "policy.json"
+        mirror = self.conf / "dns-domain-groups.conf"
+        selected.write_bytes(self.helper.render_dual(model, str(self.ca)))
+        mirror.write_bytes(self.helper.render_domain_groups(model))
+        selected.chmod(0o600)
+        mirror.chmod(0o644)
+        rendered = self.conf.parent / "rendered.conf"
+        rendered.write_text(f"conf-file {self.custom}\n")
+        return model, rendered, policy
+
+    def test_dual_site_examples(self):
+        model, rendered, policy = self.dual_site()
+        for name in ("custom", "force-foreign", "gmail-smtp", "surflare-control"):
+            example = ROOT / "router/smartdns" / (name + ".conf.example")
+            text = example.read_text().replace("/etc/smartdns/", str(self.conf) + "/")
+            (self.conf / (name + ".conf")).write_text(text)
+        domestic = self.conf / "domain-set/cn_domains.conf"
+        domestic.parent.mkdir()
+        domestic.write_text("nameserver /local.example/domestic\n")
+        rendered.write_text(
+            "server-name smartdns\nlog-level error\nlog-size 64K\nlog-num 1\n"
+            "dualstack-ip-selection no\nforce-qtype-SOA 28 65\ncache-persist no\n"
+            "resolv-file /tmp/resolv.conf.d/resolv.conf.auto\n"
+            f"conf-file '{self.custom}'\n"
+        )
+        self.read_pair(model, rendered, policy)
+
+    def test_dual_read_checks_outside_routes(self):
+        self.enroll()
+        model, rendered, policy = self.dual_site()
+        site = self.conf / "site.conf"
+        previous = self.custom.read_text()
+        self.custom.write_text(previous + "conf-file site.conf\n")
+        upstream = "server-https https://resolver.example/dns-query -exclude-default-group"
+        safe = [
+            upstream + " -group domestic",
+            "nameserver /notalpha.example/domestic",
+            "nameserver /unrelated.example/foreign",
+            "domain-rules /cdn.example/ -speed-check-mode none",
+            "domain-rules /mail.example/ -speed-check-mode none -nftset #4:inet#test#mail",
+            "server resolver.example -bootstrap-dns -exclude-default-group",
+            "cache-persist no",
+            "bind :6053 -no-speed-check",
+            "bind-tcp [::]:6053",
+            "domain-rules /one.example/ -address #",
+            "# nameserver /alpha.example/domestic",
+        ]
+        site.write_text("\n".join(safe) + "\n")
+        self.read_pair(model, rendered, policy)
+        conflicts = [
+            upstream + " -group pin_zoro -proxy proxy_dmit",
+            upstream + " -group fallback",
+            upstream + " -group=pin_dmit",
+            upstream + " -group domestic -g foreign",
+            upstream + " -ggeneral_dmit",
+            upstream + " --group=general_zoro",
+            upstream + " -gr fallback",
+            "server-http3 https://resolver.example/dns-query",
+            "server-h3 https://resolver.example/dns-query -exclude-default-group -g pin_zoro",
+            "group-begin fallback\n" + upstream + "\ngroup-end",
+            "proxy-server socks5://other.example:9999 -name proxy_zoro",
+            "nameserver /alpha.example/pin_dmit",
+            "nameserver /sub.App.Example./domestic",
+            "nameserver /beta.example/foreign",
+            "domain-rules /alpha.example/ -nameserver domestic",
+            "domain-rules /login.beta.example/ -n foreign",
+            "domain-rules /alpha.example/ -delete",
+            "nameserver /domain-set:undetermined/foreign",
+            "nameserver /*.beta.example/domestic",
+            "nameserver /-alpha.example/domestic",
+            "nameserver /-.alpha.example/domestic",
+            "cache-persist yes",
+            "cache-persist auto",
+            "cache-file /var/cache/other",
+            "hosts-file /tmp/synthetic.hosts",
+            "dnsmasq-lease-file /tmp/synthetic.leases",
+            "odhcpd-lease-file /tmp/synthetic.leases",
+            "https-record /alpha.example/target=other.example",
+            "srv-record /_service._tcp.alpha.example/other.example,443",
+            "txt-record /alpha.example/local",
+            "ca-file /tmp/other.pem",
+            "ca-path /tmp/other",
+            "unrecognized-setting yes",
+            "bind -N",
+            "server -group=fallback -exclude-default-group",
+            "domain-rules /example/ -enable-cache",
+            "domain-rules /example/ -address #",
+            "cname /example/other.example",
+            "address /example/#",
+            "nameserver /alpha.example/-",
+            "bind :6053 -no-rule-nameserver",
+            "bind-tcp :6053 -no-rules",
+            "client-rules client.example -group other",
+            "nameserver /child.alpha.example/domestic",
+            "domain-rules /app.example/ -group other",
+            "group-match -domain alpha.example -group other",
+            "nameserver /unrelated.example/pin_zoro",
+            "server-https https://resolver.example/ -exclude-default-group # -group fallback",
+        ]
+        for text in conflicts:
+            with self.subTest(text=text):
+                site.write_text(text + "\n")
+                self.assertTrue(self.helper.inspect_enrollment(self.conf, rendered=rendered))
+                with self.assertRaisesRegex(ValueError, "conflicting dual DNS route"):
+                    self.read_pair(model, rendered, policy)
+                self.assertEqual(site.read_text(), text + "\n")
 
     def test_dual_read_rejects_replaced_path(self):
         import os
