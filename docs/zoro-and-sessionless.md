@@ -242,6 +242,35 @@ The single-exit enrollment check does not enforce these dual restrictions.
 A file match does not prove that a process loaded the configuration or sent a query through the intended exit.
 The existing single-exit commands and the laptop service do not select dual operation.
 
+### Separate DNS workers for the two exits
+
+`ResolverRoutes` and `ResolverController` are library interfaces for dual operation in router rule mode.
+They do not change the installed services, router global mode or laptop mode.
+The combined file above is not a worker configuration.
+
+Use one foreground SmartDNS process per exit. Give each worker its own private listener and only its own `fragment(name)`.
+Keep domestic and local resolution separate. Do not let clients reach a worker directly.
+The caller must validate the complete configuration and identify the process, listener and loaded fragment for each generation.
+
+For non-domestic queries, call `begin` with the validated question name. The longest matching account suffix selects the fixed exit.
+Other queries, including `foreign`, follow the published general route. An unavailable worker has no fallback.
+Use `publish` for committed route changes. A change to a worker fragment requires replacement, not a route update.
+
+Use the returned lookup for one `send` and one `reply`. The caller must match the answer to the original question and client.
+Each callback must make one nonblocking write or raise an exception. Do not reenter the controller from a callback.
+Wait for the answer outside the callback. A general route change cancels pending general lookups but leaves account lookups intact.
+
+On isolation, close admission for that exit and enforce refusal in both directions. Keep the other worker running.
+The caller must retire the exact child and its proxy connections. A closed socket alone does not discard queued DNS writes.
+An exited child alone does not prove that the proxy released its side of the connection.
+
+Keep protection active while you attach a new worker. Supply two consecutive successful identity observations for that child.
+The second must confirm protection and service readiness. Finish the probe connections before release.
+The controller checks both kernel TCP tables at attachment and release. It refuses a busy transport or an unreadable inventory.
+
+The library does not start processes, remove connections, install filters or provide a DNS listener.
+The caller owns these operations and must reject requests on errors. Configuration checks alone do not verify this integration.
+
 ### Guarded DNS transition
 
 The installed watchdog exposes `--dns-transition ACTION CLEARANCE`, where `ACTION` is `apply` (Surflare to retired), `rollback` (retired to Surflare), or `reconcile` (read back an outstanding attempt). This entry changes only DNS enforcement and the installed selection; it does not stop exits, remove temporary protection, or establish whole-router readiness.

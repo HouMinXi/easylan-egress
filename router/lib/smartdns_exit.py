@@ -280,8 +280,7 @@ def select_general_group(model: dict) -> str:
     return "general_zoro"
 
 
-def render_dual(model: dict, ca_file: str) -> bytes:
-    """Render the committed policy without changing local resolver settings."""
+def _dual_settings(model, ca_file):
     from pathlib import Path
 
     if not isinstance(model, dict):
@@ -292,28 +291,91 @@ def render_dual(model: dict, ca_file: str) -> bytes:
     if (not isinstance(ca_file, str) or not ca_file or not ca_file.isascii()
             or not ca_file.isprintable() or any(c in ca_file for c in " #'\"\\")):
         raise ValueError("unsupported CA path")
-    ca_file = str(Path(ca_file))
-    group = select_general_group(model)
+    return epoch, str(Path(ca_file)), select_general_group(model), compute_pin_domain_groups(model)
+
+
+_PROXIES = {"zoro": (7890, _CF), "dmit": (7891, _GOOGLE)}
+
+
+def _resolver_fragment(ca_file, group, domains, exits):
     proxy = "proxy_" + group.removeprefix("general_")
-    lines = [
-        f"# dual-policy-epoch={model['policy_epoch']}",
-        "serve-expired no",
-        f"ca-file {ca_file}",
-        f"proxy-server socks5://{_LOOPBACK}:7890 -name proxy_zoro",
-        f"proxy-server socks5://{_LOOPBACK}:7891 -name proxy_dmit",
-        f"{_CF} -group pin_zoro -exclude-default-group -proxy proxy_zoro",
-        f"{_GOOGLE} -group pin_dmit -exclude-default-group -proxy proxy_dmit",
+    lines = ["serve-expired no", f"ca-file {ca_file}"]
+    for name in exits:
+        port, _ = _PROXIES[name]
+        lines.append(f"proxy-server socks5://{_LOOPBACK}:{port} -name proxy_{name}")
+    for name in exits:
+        _, server = _PROXIES[name]
+        lines.append(f"{server} -group pin_{name} -exclude-default-group -proxy proxy_{name}")
+    lines.extend([
         f"{_CF} -group {group} -proxy {proxy}",
         f"{_GOOGLE} -group {group} -proxy {proxy}",
         f"{_CF} -group foreign -exclude-default-group -proxy {proxy}",
         "cache-persist no",
         "domain-rules /./ -no-serve-expired",
-    ]
+    ])
     # A cached account answer can outlive its proxy. Avoid populating the
     # cache and reject expired answers until the resolver evicts them.
-    domains = compute_pin_domain_groups(model)
     lines.extend(f"domain-rules /{s}/ -no-serve-expired -no-cache" for s in sorted(domains))
     return ("\n".join(lines) + "\n").encode("ascii") + _domain_mirror(domains)
+
+
+def render_dual(model: dict, ca_file: str) -> bytes:
+    """Render the committed policy without changing local resolver settings."""
+    epoch, ca, group, domains = _dual_settings(model, ca_file)
+    header = f"# dual-policy-epoch={epoch}\n".encode("ascii")
+    return header + _resolver_fragment(ca, group, domains, _PROXIES)
+
+
+class ResolverRoutes:
+    """Snapshot the non-domestic routes of a validated, committed DNS policy."""
+
+    __slots__ = ("_epoch", "_general", "_domains", "_fragments")
+
+    def __init__(self, model, ca_file):
+        from types import MappingProxyType
+
+        self._epoch, ca, group, domains = _dual_settings(model, ca_file)
+        self._general = group.removeprefix("general_")
+        self._domains = MappingProxyType(domains)
+        fragments = {}
+        for name in _PROXIES:
+            owned = {s: g for s, g in domains.items() if g == "pin_" + name}
+            # A diversion changes dispatch, not either running configuration.
+            fragments[name] = _resolver_fragment(ca, "general_" + name, owned, (name,))
+        self._fragments = MappingProxyType(fragments)
+
+    @property
+    def epoch(self):
+        return self._epoch
+
+    @property
+    def general(self):
+        return self._general
+
+    def fragment(self, name):
+        return self._fragments[name]
+
+    def proxy_port(self, name):
+        return _PROXIES[name][0]
+
+    def classify(self, qname):
+        """Return the assigned exit and whether the name is pinned."""
+        import re
+
+        if not isinstance(qname, str) or not qname.isascii():
+            raise ValueError("invalid DNS name")
+        suffix = qname.removesuffix(".").lower()
+        if len(suffix) > 253 or any(not re.fullmatch(r"[a-z0-9_-]{1,63}", label)
+                                    for label in suffix.split(".")):
+            raise ValueError("invalid DNS name")
+        while suffix:
+            if suffix in self._domains:
+                return self._domains[suffix].removeprefix("pin_"), True
+            suffix = suffix.partition(".")[2]
+        return self.general, False
+
+    def destination(self, qname):
+        return self.classify(qname)[0]
 
 
 def dns_domain_groups_path(policy_store):
