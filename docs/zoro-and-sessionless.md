@@ -214,6 +214,31 @@ The resolver reads the domain rules from `selected-exit.conf` (mode `0600`).
 The copy in `dns-domain-groups.conf` (mode `0644`) sits beside the policy file. It is for comparison only.
 Both files must belong to `root:root` and have one link. Keep domestic upstreams outside the default group.
 
+The dual file adds one cache rule per account suffix before the domain list.
+Each rule disables new cache entries and expired answers for that suffix. The comparison file still contains only the nameserver lines.
+
+Repeated account queries cost an upstream lookup. Ordinary queries can reuse unexpired answers in memory.
+The root rule blocks expired replies even before the resolver removes the entry.
+
+Start with a clean resolver cache. The dual file disables persistence for the entire resolver.
+Do not supply a separate cache file or enable persistence in the site configuration.
+Check downstream caches separately.
+
+Only the generated file can define the two proxies and their upstream groups.
+Do not add a fallback group. A retry can send an account query through it.
+
+Keep external upstreams out of the default group. Use only the domestic group or bootstrap servers shown in the site example.
+Use plain domain names for site rules. Do not override an account suffix or any of its subdomains.
+The dual reader rejects extra proxy definitions, conditional groups, client selectors and unsupported listener options.
+
+The reader also rejects unknown directives, host files and lease files. Local records can answer account queries without the assigned proxy.
+Before dual enrollment, check the generated configuration for lease imports.
+
+The OpenWrt init script in this repository adds `dnsmasq-lease-file` by default. Set `resolve_local_hostnames` to `0` for the dual resolver.
+Keep local hostname resolution separate from the account resolver.
+
+The single-exit enrollment check does not enforce these dual restrictions.
+
 A file match does not prove that a process loaded the configuration or sent a query through the intended exit.
 The existing single-exit commands and the laptop service do not select dual operation.
 

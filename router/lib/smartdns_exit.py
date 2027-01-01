@@ -306,8 +306,14 @@ def render_dual(model: dict, ca_file: str) -> bytes:
         f"{_CF} -group {group} -proxy {proxy}",
         f"{_GOOGLE} -group {group} -proxy {proxy}",
         f"{_CF} -group foreign -exclude-default-group -proxy {proxy}",
+        "cache-persist no",
+        "domain-rules /./ -no-serve-expired",
     ]
-    return ("\n".join(lines) + "\n").encode("ascii") + render_domain_groups(model)
+    # A cached account answer can outlive its proxy. Avoid populating the
+    # cache and reject expired answers until the resolver evicts them.
+    domains = compute_pin_domain_groups(model)
+    lines.extend(f"domain-rules /{s}/ -no-serve-expired -no-cache" for s in sorted(domains))
+    return ("\n".join(lines) + "\n").encode("ascii") + _domain_mirror(domains)
 
 
 def dns_domain_groups_path(policy_store):
@@ -317,7 +323,10 @@ def dns_domain_groups_path(policy_store):
 
 
 def render_domain_groups(model: dict) -> bytes:
-    groups = compute_pin_domain_groups(model)
+    return _domain_mirror(compute_pin_domain_groups(model))
+
+
+def _domain_mirror(groups: dict) -> bytes:
     return "".join(f"nameserver /{s}/{groups[s]}\n" for s in sorted(groups)).encode("ascii")
 
 
@@ -345,7 +354,12 @@ def verify_dual_fragment(model: dict, ca_file: str, payload: bytes, mirror: byte
             or mirror != render_domain_groups(model) or not payload.endswith(mirror)):
         raise ValueError("DNS fragment or domain mirror mismatch")
     lines = payload[:len(payload) - len(mirror)].decode("ascii").splitlines()
-    if (len(lines) != 10 or lines[:3] != [f"# dual-policy-epoch={model['policy_epoch']}",
+    suffixes = sorted(compute_pin_domain_groups(model))
+    if lines[10:12] != ["cache-persist no", "domain-rules /./ -no-serve-expired"]:
+        raise ValueError("invalid DNS cache policy")
+    if lines[12:] != [f"domain-rules /{s}/ -no-serve-expired -no-cache" for s in suffixes]:
+        raise ValueError("invalid account cache rules")
+    if (len(lines) < 10 or lines[:3] != [f"# dual-policy-epoch={model['policy_epoch']}",
                                        "serve-expired no", f"ca-file {Path(ca_file)}"]):
         raise ValueError("invalid DNS header")
     servers = {}
@@ -358,7 +372,7 @@ def verify_dual_fragment(model: dict, ca_file: str, payload: bytes, mirror: byte
     groups = {}
     layout = [("pin_zoro", _CF), ("pin_dmit", _GOOGLE),
               (general, _CF), (general, _GOOGLE), ("foreign", _CF)]
-    for line, (name, endpoint) in zip(lines[5:], layout):
+    for line, (name, endpoint) in zip(lines[5:10], layout):
         parts = line.split()
         prefix = [*endpoint.split(), "-group", name]
         if name != general:
@@ -516,6 +530,110 @@ def inspect_enrollment(
     return True
 
 
+def _check_dual_site(rendered, conf_dir, domains):
+    """Check site directives outside the generated fragment under the policy lock."""
+    import re
+    import shlex
+    from pathlib import Path
+
+    # SmartDNS can retry a pinned query in the global fallback group. Its
+    # option parser also accepts repeated, short and abbreviated group flags.
+    # Only the site's explicit domestic and bootstrap forms are supported.
+    upstreams = {"server", "server-tcp", "server-tls", "server-https",
+                 "server-quic", "server-http3", "server-h3"}
+    listeners = {"bind", "bind-tcp", "bind-tls", "bind-http", "bind-https"}
+    site_options = {"-bootstrap-dns", "-exclude-default-group"}
+    bind_options = {"-no-speed-check", "-no-cache", "-no-serve-expired",
+                    "-no-dualstack-selection", "-force-aaaa-soa"}
+
+    # Local host and lease records can answer a pinned name without using
+    # its proxy. Admit only known site settings, even in nested includes.
+    site_settings = {
+        "server-name", "speed-check-mode", "dualstack-ip-selection", "response-mode",
+        "cache-size", "cache-mem-size", "prefetch-domain", "resolv-file",
+        "rr-ttl", "rr-ttl-min", "rr-ttl-max", "rr-ttl-reply-max",
+        "force-AAAA-SOA", "force-qtype-SOA", "blacklist-ip",
+        "log-file", "log-level", "log-size", "log-num",
+    }
+
+    ancestors = set()
+    for domain in domains:
+        while "." in domain:
+            domain = domain.partition(".")[2]
+            ancestors.add(domain)
+
+    def supported(words):
+        key, *args = words
+        if key in upstreams or key in listeners:
+            if not args or not args[0] or args[0].startswith("-"):
+                return False
+        if key in upstreams:
+            options = args[1:]
+            if "-exclude-default-group" not in options:
+                return False
+            if "-group" in options:
+                i = options.index("-group")
+                if options[i:i + 2] != ["-group", "domestic"]:
+                    return False
+                del options[i:i + 2]
+            return set(options) <= site_options
+        if key in listeners:
+            return set(args[1:]) <= bind_options
+        if key in {"cache-persist", "serve-expired"}:
+            return args == ["no"]
+        if key not in {"nameserver", "domain-rules", "address", "cname"}:
+            return key in site_settings
+        if not args or args[0].count("/") != 2 or not args[0].startswith("/"):
+            return False
+        _, suffix, value = args[0].split("/")
+        suffix = suffix.lower().strip(".")
+        if suffix.startswith("-") or not re.fullmatch(r"[a-z0-9_-]+(?:[.][a-z0-9_-]+)*", suffix):
+            return False
+        if key != "nameserver" and suffix in ancestors:
+            return False
+        # Walk labels rather than scanning every account for each site rule.
+        while suffix:
+            if suffix in domains:
+                return False
+            suffix = suffix.partition(".")[2]
+        if key == "nameserver":
+            return value in {"domestic", "foreign"} and len(args) == 1
+        if key == "domain-rules":
+            return not any(arg.startswith(("-n", "--n", "-g", "--g")) and
+                           arg not in {"-nftset", "-no-serve-expired", "-no-cache"}
+                           for arg in args[1:])
+        return True
+
+    # Enrollment already checked the include boundaries. Scan the same files
+    # for route ownership without changing the single-exit enrollment rules.
+    selected = conf_dir.absolute() / "selected-exit.conf"
+    pending = [Path(rendered).absolute()]
+    seen = set()
+    while pending:
+        path = pending.pop()
+        if path == selected or path in seen:
+            continue
+        seen.add(path)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("untrusted DNS include")
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            # Inline '#' can start an nftset argument, not a comment.
+            if "\\" in line or "\x00" in line:
+                raise ValueError("unsupported dual DNS syntax")
+            words = shlex.split(line)
+            if words[0] == "conf-file":
+                if len(words) != 2:
+                    raise ValueError("unsupported dual DNS include")
+                child = Path(os.path.normpath(path.parent / words[1]))
+                if not child.resolve(strict=True).is_relative_to(conf_dir.resolve(strict=True)):
+                    raise ValueError("untrusted DNS include")
+                pending.append(child)
+            elif not supported(words):
+                raise ValueError("conflicting dual DNS route: " + words[0])
+
+
 def read_dual_fragment(model: dict, conf_dir, ca_file, rendered, policy_store):
     """Read the enrolled files under the caller's policy lock, without activation."""
     from pathlib import Path
@@ -551,6 +669,7 @@ def read_dual_fragment(model: dict, conf_dir, ca_file, rendered, policy_store):
     fragment, first = read(selected, 0o600, len(render_dual(model, ca)))
     mirror, second = read(domain_list, 0o644, len(render_domain_groups(model)))
     groups, servers = verify_dual_fragment(model, ca, fragment, mirror)
+    _check_dual_site(rendered, conf_dir, compute_pin_domain_groups(model))
     if identity(selected.lstat()) != first or identity(domain_list.lstat()) != second:
         raise ValueError("resolver fragment changed during readback")
     return fragment, mirror, groups, servers
