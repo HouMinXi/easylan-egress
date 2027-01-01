@@ -1,4 +1,4 @@
-"""Generate the local TCP admission fragment for the dual-policy table.
+"""Control admission to local TCP outlets and independent DNS workers.
 
 The caller supplies validated policy decisions and owns the whole transaction.
 This module never invokes nft or changes a running service.
@@ -9,6 +9,7 @@ from ipaddress import IPv4Address
 import os
 from pathlib import Path
 import re
+from threading import Lock
 import time
 
 
@@ -56,21 +57,39 @@ def require_retired(ports, *, identify, retire):
             or type(ack.stamps) is not tuple or any(type(s) is not bytes for s in ack.stamps)
             or ack.ports != ordered or ack.stamps != stamps):
         raise PermissionError('missing retirement confirmation')
+    _require_idle(ports)
+    if listener_stamps(ordered, identify) != stamps or time.monotonic() >= deadline:
+        raise PermissionError('retirement no longer current')
+
+
+def _require_idle(ports, *, loopback=False):
+    """A stopped resolver may leave either end of its local proxy stream alive."""
     for name, width in (('tcp', 8), ('tcp6', 32)):
         with (Path('/proc/net') / name).open(encoding='ascii') as table:
             header = table.readline().split()
-            if (len(header) < 4 or header[1] != 'local_address' or header[3] != 'st'):
+            if (len(header) < 4 or header[1] != 'local_address' or header[3] != 'st'
+                    or header[2] not in ('rem_address', 'remote_address')):
                 raise PermissionError('unrecognized socket inventory')
             for line in table:
                 columns = line.split()
                 if (not line.endswith('\n') or len(columns) < 10
-                        or not re.fullmatch(r'[0-9A-F]{%d}:[0-9A-F]{4}' % width, columns[1])):
+                        or not re.fullmatch('[0-9A-F]{2}', columns[3])
+                        or not all(re.fullmatch(r'[0-9A-F]{%d}:[0-9A-F]{4}' % width, field)
+                                   for field in columns[1:3])):
                     raise PermissionError('incomplete socket inventory')
-                port = int(columns[1][-4:], 16)
-                if port in ports and columns[3] not in {'0A', '06'}:
+                if columns[3] in {'0A', '06'}:
+                    continue
+                if int(columns[1][-4:], 16) in ports:
                     raise PermissionError('prior transport not retired')
-    if listener_stamps(ordered, identify) != stamps or time.monotonic() >= deadline:
-        raise PermissionError('retirement no longer current')
+                if loopback and int(columns[2][-4:], 16) in ports:
+                    import sys
+                    from ipaddress import ip_address
+
+                    raw = columns[2].split(':')[0]
+                    peer = ip_address(b''.join(int(raw[i:i + 8], 16).to_bytes(4, sys.byteorder)
+                                               for i in range(0, width, 8)))
+                    if peer.is_loopback or (width == 32 and peer.ipv4_mapped and peer.ipv4_mapped.is_loopback):
+                        raise PermissionError('prior transport not retired')
 
 
 _MANAGED = {'zoro': 18081, 'dmit': 18082}
@@ -104,6 +123,148 @@ class Recovery:
             return False
         # A denied or failed release also consumes the pair of good rounds.
         return reopen() is True
+
+
+@dataclass
+class _ResolverWorker:
+    child: object
+    stamp: bytes
+    recovery: Recovery
+    ready: bool = False
+
+
+class ResolverController:
+    """Bind proxy DNS admission to two independently owned foreground children.
+
+    The policy writer supplies committed routes and closes admission before
+    retiring a child. It owns process control and the transport guards. The
+    identifier must verify the actual listener, process and loaded fragment.
+    It returns a stable nonempty byte string for that generation only.
+    """
+
+    def __init__(self, routes, *, identify):
+        self._routes = routes
+        self._general = object()
+        self._identify = identify
+        self._workers = {}
+        self._lock = Lock()
+
+    def publish(self, routes):
+        """Apply a committed diversion without interrupting pinned lookups."""
+        with self._lock:
+            if routes.epoch < self._routes.epoch:
+                raise ValueError('stale DNS policy')
+            if any(routes.fragment(n) != self._routes.fragment(n) for n in _MANAGED):
+                raise ValueError('resolver configuration requires new workers')
+            if routes.general != self._routes.general:
+                if routes.epoch == self._routes.epoch:
+                    raise ValueError('conflicting DNS policy')
+                self._general = object()
+            self._routes = routes
+
+    def close(self, name):
+        """Revoke even queued work. Return the exact child still owed retirement."""
+        with self._lock:
+            if name not in _MANAGED:
+                raise ValueError('unknown resolver')
+            worker = self._workers.get(name)
+            if worker is not None:
+                worker.stamp = b''
+                return worker.child
+
+    def _identity(self, name, child):
+        stamp = self._identify(name, child, self._routes.fragment(name))
+        if type(stamp) is not bytes or not stamp or child.poll() is not None:
+            raise PermissionError('unverified resolver')
+        return stamp
+
+    def attach(self, name, child, *, protected):
+        """Register a new child under verified refusal, never an inherited service."""
+        with self._lock:
+            if name not in _MANAGED or protected is not True:
+                raise PermissionError('protected resolver start required')
+            old = self._workers.get(name)
+            if old and (old.stamp or old.child.poll() is None):
+                raise PermissionError('prior resolver not retired')
+            if any(w.child is child or w.child.pid == child.pid and w.child.poll() is None
+                   for w in self._workers.values()):
+                raise PermissionError('shared resolver process')
+            _require_idle({self._routes.proxy_port(name)}, loopback=True)
+            stamp = self._identity(name, child)
+            self._workers[name] = _ResolverWorker(child, stamp, Recovery())
+
+    def _verified(self, name):
+        worker = self._workers.get(name)
+        if not worker or not worker.stamp:
+            raise PermissionError('resolver closed')
+        try:
+            if self._identity(name, worker.child) != worker.stamp:
+                raise PermissionError('resolver changed')
+        except Exception:
+            worker.stamp = b''
+            raise
+        return worker
+
+    def observe(self, name, child, sequence, *, identity_ok, protected, service_ready):
+        """Consume one authenticated recovery result for this child only."""
+        with self._lock:
+            worker = self._workers.get(name)
+            if not worker or worker.child is not child or not worker.stamp:
+                return False
+            self._verified(name)
+            if worker.ready:
+                raise ValueError('resolver already admitted')
+
+            def release():
+                _require_idle({self._routes.proxy_port(name)}, loopback=True)
+                self._verified(name)
+                return True
+
+            worker.ready = worker.recovery.observe(
+                sequence, identity_ok=identity_ok, protected=protected,
+                service_ready=service_ready, reopen=release)
+            return worker.ready
+
+    def begin(self, qname):
+        with self._lock:
+            name, pinned = self._routes.classify(qname)
+            worker = self._verified(name)
+            if not worker.ready:
+                raise PermissionError('resolver not yet admitted')
+            return _Lookup(self, name, worker, None if pinned else self._general)
+
+
+class _Lookup:
+    """Serialize only the final nonblocking writes with closure, never a wait for DNS."""
+
+    def __init__(self, pool, name, worker, general):
+        self._pool = pool
+        self._name = name
+        self._worker = worker
+        self._general = general
+        self._next = 'send'
+
+    def _write(self, step, write):
+        with self._pool._lock:
+            if self._next != step:
+                raise PermissionError('unexpected lookup step')
+            # A failed write can have an unknown outcome. Never replay it.
+            self._next = None
+            if self._general is not None and self._general is not self._pool._general:
+                raise PermissionError('general route changed')
+            worker = self._pool._verified(self._name)
+            if worker is not self._worker:
+                raise PermissionError('retired lookup')
+            result = write(self._name, worker.child)
+            if step == 'send':
+                self._next = 'reply'
+            return result
+
+    def send(self, write):
+        return self._write('send', write)
+
+    def reply(self, write):
+        return self._write('reply', write)
 
 
 class LocalOutlets:

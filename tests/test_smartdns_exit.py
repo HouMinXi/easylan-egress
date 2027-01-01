@@ -1732,6 +1732,51 @@ class SelectedExit(unittest.TestCase):
                 self.assertTrue(lines[9].endswith(
                     f"-group foreign -exclude-default-group -proxy proxy_{target}"))
 
+    def test_worker_uses_one_exit_even_when_general_changes(self):
+        model = self.dual_model()
+        self.assertTrue(hasattr(self.helper, "ResolverRoutes"),
+                        "dual fragment still gives each worker both proxies")
+        routes = self.helper.ResolverRoutes(model, str(self.ca))
+        for name, other, port, pin in (("zoro", "dmit", 7890, "alpha"),
+                                       ("dmit", "zoro", 7891, "beta")):
+            with self.subTest(exit=name):
+                fragment = routes.fragment(name)
+                rows = fragment.decode().splitlines()
+                self.assertNotIn("proxy_" + other, fragment.decode(), "foreign proxy in worker")
+                proxy, = [row for row in rows if row.startswith("proxy-server ")]
+                self.assertTrue(proxy.endswith(f":{port} -name proxy_{name}"))
+                upstreams = [row for row in rows if row.startswith("server-")]
+                self.assertEqual(len(upstreams), 4)
+                self.assertTrue(all(row.endswith("-proxy proxy_" + name) for row in upstreams))
+                self.assertEqual(sum(" -exclude-default-group " not in row for row in upstreams), 2)
+                self.assertIn(f"nameserver /{pin}.example/pin_{name}", rows)
+                self.assertIn(f"domain-rules /{pin}.example/ -no-serve-expired -no-cache", rows)
+                self.assertIn("cache-persist no", rows)
+                self.assertIn("domain-rules /./ -no-serve-expired", rows)
+                self.assertEqual(routes.destination(f"API.{pin.upper()}.EXAMPLE."), name)
+        for state in ("ACTIVE", "DIVERT_HOLD"):
+            model["policy_epoch"] += 1
+            model["diversion"]["state"] = state
+            moved = self.helper.ResolverRoutes(model, str(self.ca))
+            for name in ("zoro", "dmit"):
+                self.assertEqual(moved.fragment(name), routes.fragment(name),
+                                 "diversion replaced a resolver")
+            self.assertEqual(routes.destination("notbeta.example"), "zoro")
+            self.assertEqual(moved.destination("notalpha.example"), "dmit")
+            self.assertEqual(moved.destination("alpha.example"), "zoro")
+            self.assertEqual(moved.destination("beta.example"), "dmit")
+
+    def test_worker_does_not_route_malformed_names_as_general(self):
+        model = self.dual_model()
+        model["protected_domains"]["fixed_b"].append("api.alpha.example")
+        routes = self.helper.ResolverRoutes(model, str(self.ca))
+        self.assertEqual(routes.destination("v1.api.alpha.example"), "dmit")
+        self.assertEqual(routes.destination("v1.api2.alpha.example"), "zoro")
+        for name in ("", ".", ".alpha.example", "App..beta.example", "b\xe9ta.example",
+                     "beta.example..", "beta.example ", "a" * 64, "a." * 127 + "a", None):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                routes.destination(name)
+
     def test_dual_account_conflicts(self):
         model = self.dual_model()
         pins = model["pins"]
@@ -2460,6 +2505,290 @@ class SelectedExit(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.helper.prepare(self.conf, "zoro", self.ca)
         self.assertFalse((self.conf / "selected-exit.conf").exists())
+
+
+class ResolverOwnership(unittest.TestCase):
+    class Child:
+        def __init__(self, pid):
+            self.pid = pid
+            self.status = None
+
+        def poll(self):
+            return self.status
+
+    def setUp(self):
+        import runpy
+        from io import StringIO
+        from unittest.mock import patch
+
+        helper = runpy.run_path(str(ROOT / "router/lib/smartdns_exit.py"))
+        admission = runpy.run_path(str(ROOT / "router/lib/local_outlets.py"))
+        self.tables = {
+            Path("/proc/net/tcp"): "sl local_address rem_address st\n",
+            Path("/proc/net/tcp6"): "sl local_address remote_address st\n",
+        }
+        original = Path.open
+
+        def inventory(path, *args, **kwargs):
+            if path in self.tables:
+                return StringIO(self.tables[path])
+            return original(path, *args, **kwargs)
+
+        proc = patch.object(Path, "open", inventory)
+        proc.start()
+        self.addCleanup(proc.stop)
+        self.assertIn("ResolverController", tuple(admission), "no resolver retirement boundary")
+        self.routes = helper["ResolverRoutes"]
+        self.model = SelectedExit.dual_model(self)
+        self.owners = {}
+        self.children = {"zoro": self.Child(11), "dmit": self.Child(12)}
+        self.calls = []
+        self.pool = admission["ResolverController"](self.policy(), identify=self.identify)
+
+    def identify(self, name, child, fragment):
+        owner, data, stamp = self.owners[name]
+        if child is not owner or data != fragment:
+            raise PermissionError("wrong owner or config")
+        return stamp
+
+    def policy(self):
+        return self.routes(self.model, "/test/ca.pem")
+
+    def attach(self, name, child):
+        self.owners[name] = child, self.policy().fragment(name), str(child.pid).encode()
+        self.pool.attach(name, child, protected=True)
+
+    def observe(self, name, child, sequence, protected=True):
+        return self.pool.observe(name, child, sequence, identity_ok=True,
+                                 protected=protected, service_ready=True)
+
+    def start_pair(self):
+        for name, child in self.children.items():
+            self.attach(name, child)
+            self.assertFalse(self.observe(name, child, 1))
+            self.assertTrue(self.observe(name, child, 2))
+
+    def sent(self, name, child):
+        self.calls.append((name, child.pid))
+
+    def test_exit_must_retire_before_replacement(self):
+        self.start_pair()
+        old = self.children["dmit"]
+        new = self.Child(13)
+        self.assertIs(self.pool.close("dmit"), old)
+        with self.assertRaises(PermissionError, msg="closed worker accepted a pin"):
+            self.pool.begin("beta.example")
+        # Make the replacement independently valid while its predecessor is alive.
+        with self.assertRaisesRegex(PermissionError, "prior resolver not retired",
+                                    msg="replaced a live worker"):
+            self.attach("dmit", new)
+        self.pool.begin("alpha.example").send(self.sent)
+        old.status = 0
+        self.attach("dmit", new)
+        self.assertFalse(self.observe("dmit", old, 3), "late result advanced replacement")
+        self.assertFalse(self.observe("dmit", new, 4), "inherited a good round")
+        self.assertFalse(self.observe("dmit", new, 5, protected=False))
+        self.assertFalse(self.observe("dmit", new, 6))
+        self.assertTrue(self.observe("dmit", new, 7))
+        self.pool.begin("beta.example").send(self.sent)
+        self.assertEqual(self.calls, [("zoro", 11), ("dmit", 13)])
+
+    def test_lookup_consumes_each_write_once(self):
+        self.start_pair()
+        lookup = self.pool.begin("beta.example")
+        lookup.send(self.sent)
+        with self.assertRaises(PermissionError, msg="question sent twice"):
+            lookup.send(self.sent)
+        lookup.reply(self.sent)
+        with self.assertRaises(PermissionError, msg="answer sent twice"):
+            lookup.reply(self.sent)
+        with self.assertRaises(PermissionError, msg="answer without a question"):
+            self.pool.begin("beta.example").reply(self.sent)
+
+        def uncertain(name, child):
+            raise OSError("unknown send outcome")
+
+        lookup = self.pool.begin("alpha.example")
+        with self.assertRaises(OSError):
+            lookup.send(uncertain)
+        for action in (lookup.send, lookup.reply):
+            with self.assertRaises(PermissionError, msg="retried an uncertain write"):
+                action(self.sent)
+        self.assertEqual(self.calls, [("dmit", 12)] * 2)
+
+    def test_surviving_transport_blocks_only_its_exit(self):
+        import ipaddress
+
+        def address(text):
+            raw = ipaddress.ip_address(text).packed
+            return "".join(f"{word:08X}" for word, in struct.iter_unpack("=I", raw))
+
+        self.start_pair()
+        self.pool.close("zoro").status = 0
+        new = self.Child(14)
+        empty = self.tables.copy()
+        tcp, tcp6 = self.tables
+        for table, ip in ((tcp, "127.0.0.1"), (tcp6, "::1"), (tcp6, "::ffff:127.0.0.1")):
+            for local, remote in ((7890, 51234), (51234, 7890)):
+                a = f"{address(ip)}:{local:04X}"
+                b = f"{address(ip)}:{remote:04X}"
+                self.tables[table] = empty[table] + f"0: {a} {b} 01 0:0 0:0 0 0 0 123\n"
+                with self.assertRaisesRegex(PermissionError, "transport not retired",
+                                            msg="surviving connection accepted"):
+                    self.attach("zoro", new)
+                self.pool.begin("beta.example").send(self.sent)
+                self.tables.update(empty)
+        self.tables[tcp] += f"0: 00000000:CAFE {address('192.0.2.1')}:1ED2 01 0:0 0:0 0 0 0 123\n"
+        self.attach("zoro", new)
+        self.assertFalse(self.observe("zoro", new, 3))
+        self.tables[tcp] += "1: 00000000:1ED2 00000000:CAFE 01 0:0 0:0 0 0 0 123\n"
+        with self.assertRaisesRegex(PermissionError, "transport not retired",
+                                    msg="transport appeared before release"):
+            self.observe("zoro", new, 4)
+        with self.assertRaises(PermissionError):
+            self.pool.begin("alpha.example")
+        self.tables.update(empty)
+        self.assertFalse(self.observe("zoro", new, 5))
+        self.assertTrue(self.observe("zoro", new, 6))
+        self.assertEqual(self.calls, [("dmit", 12)] * 6)
+
+    def test_mapped_peer_without_implicit_ipv4_classification(self):
+        from ipaddress import IPv6Address
+        from unittest.mock import patch
+
+        # Some runtimes classify only the native IPv6 loopback. Do not let
+        # the host's implicit delegation hide the mapped-address check.
+        peer = IPv6Address((0xffff << 32) + 0x7f000001)
+        raw = "".join(f"{word:08X}" for word, in struct.iter_unpack("=I", peer.packed))
+        self.tables[Path("/proc/net/tcp6")] += (
+            f"0: {'0'*32}:CAFE {raw}:1ED3 01 0:0 0:0 0 0 0 123\n"
+        )
+        native_only = property(lambda ip: int(ip) == 1)
+        with patch.object(IPv6Address, "is_loopback", native_only):
+            self.assertFalse(peer.is_loopback)
+            self.assertTrue(peer.ipv4_mapped.is_loopback)
+            with self.assertRaisesRegex(PermissionError, "transport not retired",
+                                        msg="mapped resolver connection accepted"):
+                self.attach("dmit", self.children["dmit"])
+            self.attach("zoro", self.children["zoro"])
+
+    def test_unknown_inventory_is_not_idle(self):
+        tcp, tcp6 = self.tables
+        header = self.tables[tcp6]
+        for bad in ("", "sl local_address other st\n", header + "0: truncated\n",
+                    header + f"0: {'0'*32}:CAFE broken 01 0 0 0 0 0 123\n",
+                    header + f"0: {'0'*32}:CAFE {'0'*32}:1ED3 ?? 0 0 0 0 0 123\n"):
+            self.tables[tcp6] = bad
+            with self.assertRaisesRegex(PermissionError, "inventory", msg="unknown inventory accepted"):
+                self.attach("dmit", self.children["dmit"])
+        self.tables[tcp6] = header
+        self.tables[tcp] += "0: 00000000:1ED3 00000000:0000 0A 0 0 0 0 0 123\n"
+        self.tables[tcp] += "1: 00000000:1ED3 00000000:CAFE 06 0 0 0 0 0 0\n"
+        self.start_pair()
+
+    def test_owner_change_closes_pending_writes(self):
+        self.start_pair()
+        for name, suffix, stage in (("zoro", "alpha", "send"), ("dmit", "beta", "reply")):
+            key = suffix + ".example"
+            request = self.pool.begin(key)
+            if stage == "reply":
+                request.send(self.sent)
+            child, fragment, stamp = self.owners[name]
+            self.owners[name] = child, fragment, stamp + b"changed"
+            with self.assertRaisesRegex(PermissionError, "changed", msg="stale listener used"):
+                getattr(request, stage)(self.sent)
+            self.owners[name] = child, fragment, stamp
+            with self.assertRaises(PermissionError, msg="identity restored without retirement"):
+                self.pool.begin(key)
+        self.assertEqual(self.calls, [("dmit", 12)])
+
+    def test_worker_registration_and_recovery_boundaries(self):
+        child = self.children["zoro"]
+        self.owners["zoro"] = child, self.policy().fragment("zoro"), b"generation"
+        with self.assertRaises(PermissionError, msg="unprotected start"):
+            self.pool.attach("zoro", child, protected=1)
+        self.attach("zoro", child)
+        with self.assertRaisesRegex(PermissionError, "shared", msg="duplicate owner"):
+            self.attach("dmit", self.Child(child.pid))
+        for seq in (1, 1, 2, 4):
+            self.assertFalse(self.observe("zoro", child, seq), "stale or skipped interval")
+            with self.assertRaises(PermissionError, msg="premature release"):
+                self.pool.begin("alpha.example")
+        self.assertFalse(self.pool.observe("zoro", child, 5, identity_ok=True, protected=True,
+                                           service_ready=1), "non-boolean readiness")
+        self.assertFalse(self.observe("zoro", child, 6))
+        self.assertTrue(self.observe("zoro", child, 7))
+        child.status = 0
+        with self.assertRaises(PermissionError, msg="exited resolver accepted"):
+            self.pool.begin("alpha.example")
+
+    def test_policy_publication_rejects_stale_or_changed_inputs(self):
+        self.start_pair()
+        pending = self.pool.begin("ordinary.example")
+        self.model["policy_epoch"] -= 1
+        with self.assertRaisesRegex(ValueError, "stale", msg="stale policy accepted"):
+            self.pool.publish(self.policy())
+        self.model["policy_epoch"] += 1
+        self.model["overrides"] = [{"target_exit": "dmit"}]
+        with self.assertRaisesRegex(ValueError, "conflicting", msg="same epoch rerouted"):
+            self.pool.publish(self.policy())
+        self.model["policy_epoch"] += 1
+        self.model["overrides"].clear()
+        self.pool.publish(self.policy())
+        self.model["protected_domains"]["fixed_b"].append("ordinary.example")
+        with self.assertRaisesRegex(ValueError, "configuration", msg="changed pin set accepted"):
+            self.pool.publish(self.policy())
+        pending.send(self.sent)
+        self.pool.begin("ordinary.example").send(self.sent)
+        self.assertEqual(self.calls, [("zoro", 11)] * 2)
+
+    def test_installed_snapshot_cannot_change_outside_publication(self):
+        routes = self.policy()
+        self.pool.publish(routes)
+        self.start_pair()
+        for field, value in (("general", "dmit"), ("epoch", 1)):
+            with self.subTest(field=field), self.assertRaises(AttributeError, msg="mutable DNS snapshot"):
+                setattr(routes, field, value)
+        self.pool.begin("ordinary.example").send(self.sent)
+        self.assertEqual(self.calls, [("zoro", 11)])
+
+    def test_lookup_cannot_cross_replacement(self):
+        self.start_pair()
+        queued = self.pool.begin("alpha.example")
+        sent = self.pool.begin("alpha.example")
+        sent.send(self.sent)
+        peer = self.pool.begin("beta.example")
+        self.pool.close("zoro").status = 0
+        new = self.Child(13)
+        self.attach("zoro", new)
+        self.assertFalse(self.observe("zoro", new, 3))
+        self.assertTrue(self.observe("zoro", new, 4))
+        with self.assertRaises(PermissionError, msg="old request crossed retirement"):
+            queued.send(self.sent)
+        self.assertTrue(hasattr(sent, "reply"), "missing reply check")
+        with self.assertRaises(PermissionError, msg="old reply crossed retirement"):
+            sent.reply(self.sent)
+        peer.send(self.sent)
+        self.pool.begin("alpha.example").send(self.sent)
+        self.assertEqual(self.calls, [("zoro", 11), ("dmit", 12), ("zoro", 13)])
+
+    def test_diversion_round_trip_preserves_only_pins(self):
+        self.start_pair()
+        queued = self.pool.begin("ordinary.example")
+        sent = self.pool.begin("compat.example")
+        sent.send(self.sent)
+        pin = self.pool.begin("alpha.example")
+        self.assertTrue(hasattr(self.pool, "publish"), "missing committed change")
+        for state in ("ACTIVE", "NONE"):
+            self.model["diversion"]["state"] = state
+            self.model["policy_epoch"] += 1
+            self.pool.publish(self.policy())
+            self.pool.begin("ordinary.example").send(self.sent)
+        for action in (queued.send, sent.reply):
+            with self.assertRaises(PermissionError, msg="general route changed twice"):
+                action(self.sent)
+        pin.send(self.sent)
+        self.assertEqual(self.calls, [("zoro", 11), ("dmit", 12), ("zoro", 11), ("zoro", 11)])
 
 
 if __name__ == "__main__":
