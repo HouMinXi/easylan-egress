@@ -268,8 +268,36 @@ Keep protection active while you attach a new worker. Supply two consecutive suc
 The second must confirm protection and service readiness. Finish the probe connections before release.
 The controller checks both kernel TCP tables at attachment and release. It refuses a busy transport or an unreadable inventory.
 
-The library does not start processes, remove connections, install filters or provide a DNS listener.
-The caller owns these operations and must reject requests on errors. Configuration checks alone do not verify this integration.
+### Manage the private resolver processes
+
+Use [ResolverProcesses](../router/lib/primary_listeners.py) under the policy writer's lock.
+Create one owner for both exits before you change admission. Give `owner.identify` to `ResolverController`.
+`ResolverRoutes` rejects an account suffix that cannot fit in a DNS question.
+The older combined file format does not enforce this check.
+
+1. Verify the filters before you pass `protected=True`. Block direct client access to the private listeners.
+2. Call `owner.start(name, protected=True)` and keep the returned child handle.
+   Each foreground process reads its own sealed configuration from standard input.
+   The private loopback ports are UDP `16053` for `zoro` and `16054` for `dmit`. Neither uses the public port `6053`.
+3. Wait for the listener outside the controller callback. Check the child with `identify` before attachment.
+   A successful start does not prove readiness. Do not adopt an existing process.
+4. To replace a worker, close admission and verify the filters again. Allow reset packets but not application data.
+   Call `owner.retire(controller, name, child, protected=True)` before you start the replacement.
+   The owner checks both the socket identity and the process before it closes an established IPv4 loopback client connection.
+   It does not close a proxy listener or a connection from another client.
+5. Keep admission closed on error. Check the child and both connection endpoints before you retry.
+   A busy proxy port prevents attachment even if the previous child exited. Never clear all connections on the port.
+
+Check the target before activation. Use Python 3.9 or later and Linux 5.3 or later.
+The owner requires a direct SmartDNS executable at `/usr/sbin/smartdns`, not a loader script.
+
+The constructor checks `os.memfd_create`, file seals with `fcntl.F_ADD_SEALS`, and a socket for Linux diagnostics.
+It checks `os.pidfd_open` and `signal.pidfd_send_signal` on its own process with signal zero.
+If a check fails, the constructor raises `OSError`. Do not take over DNS.
+
+The checks do not prove permission to stop a child or close a connection.
+Verify complete process visibility, access to the child and support for `SOCK_DESTROY` on the target.
+The caller still supplies the public listener, traffic filters and protected probes. The installer does not enable this interface.
 
 ### Guarded DNS transition
 

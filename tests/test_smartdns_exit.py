@@ -1766,6 +1766,23 @@ class SelectedExit(unittest.TestCase):
             self.assertEqual(moved.destination("alpha.example"), "zoro")
             self.assertEqual(moved.destination("beta.example"), "dmit")
 
+    def test_worker_rejects_unencodable_pins_before_startup(self):
+        model = self.dual_model()
+        suffixes = model["protected_domains"]["fixed_b"]
+        longest = ".".join(["a" * 63] * 3 + ["z" * 61])
+        suffixes.append(longest)
+        routes = self.helper.ResolverRoutes(model, str(self.ca))
+        self.assertEqual(routes.classify(longest), ("dmit", True))
+        self.assertEqual(len(self.helper.build_dns_query(longest, "A", 1)), 12 + 255 + 4)
+        for suffix in ("b" * 64, "pin." + "b" * 64 + ".example"):
+            with self.subTest(suffix=suffix):
+                suffixes[-1] = suffix
+                self.assertIn(suffix.encode(), self.helper.render_dual(model, str(self.ca)))
+                with self.assertRaises(ValueError):
+                    self.helper.build_dns_query(suffix, "A", 1)
+                with self.assertRaises(ValueError, msg="unencodable pin enrolled"):
+                    self.helper.ResolverRoutes(model, str(self.ca))
+
     def test_worker_does_not_route_malformed_names_as_general(self):
         model = self.dual_model()
         model["protected_domains"]["fixed_b"].append("api.alpha.example")
@@ -2505,6 +2522,368 @@ class SelectedExit(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.helper.prepare(self.conf, "zoro", self.ca)
         self.assertFalse((self.conf / "selected-exit.conf").exists())
+
+
+class ResolverProcesses(unittest.TestCase):
+    def setUp(self):
+        import runpy
+
+        self.runtime = runpy.run_path(str(ROOT / "router/lib/primary_listeners.py"))
+        self.assertIn("ResolverProcesses", tuple(self.runtime), "no managed DNS child")
+        helper = runpy.run_path(str(ROOT / "router/lib/smartdns_exit.py"))
+        self.routes = helper["ResolverRoutes"](SelectedExit.dual_model(self), "/test/ca.pem")
+        self.owner = self.runtime["ResolverProcesses"](self.routes)
+
+    def test_worker_owner_requires_launch_and_retirement_support(self):
+        import fcntl
+        import os
+        import signal
+        from unittest.mock import patch
+
+        owner = self.runtime["ResolverProcesses"]
+        with patch.object(tempfile, "mkdtemp") as create, patch.object(subprocess, "Popen") as launch:
+            for module, attribute in ((os, "memfd_create"), (os, "MFD_ALLOW_SEALING"),
+                                      (fcntl, "F_ADD_SEALS"), (os, "pidfd_open"),
+                                      (signal, "pidfd_send_signal"), (socket, "AF_NETLINK")):
+                with self.subTest(missing=attribute), patch.object(module, attribute):
+                    delattr(module, attribute)
+                    with self.assertRaisesRegex(OSError, "resolver runtime", msg="unsupported owner accepted"):
+                        owner(self.routes)
+            create.assert_not_called()
+            launch.assert_not_called()
+
+    def test_worker_owner_probes_self_and_releases_descriptors(self):
+        import fcntl
+        import os
+        import signal
+        from unittest.mock import patch
+
+        owner = self.runtime["ResolverProcesses"]
+        for module, method in ((fcntl, "fcntl"), (os, "pidfd_open"),
+                               (signal, "pidfd_send_signal"), (socket, "socket")):
+            with self.subTest(denied=method), patch.object(module, method, side_effect=PermissionError):
+                before = set(os.listdir("/proc/self/fd"))
+                with self.assertRaisesRegex(OSError, "resolver runtime", msg="unusable operation accepted"):
+                    owner(self.routes)
+                self.assertEqual(set(os.listdir("/proc/self/fd")), before, "leaked preflight descriptor")
+
+        with patch.object(os, "pidfd_open", wraps=os.pidfd_open) as handle, \
+                patch.object(signal, "pidfd_send_signal") as send:
+            before = set(os.listdir("/proc/self/fd"))
+            owner(self.routes)
+            handle.assert_called_once_with(os.getpid())
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[1], 0, "preflight delivered a signal")
+            self.assertEqual(set(os.listdir("/proc/self/fd")), before, "leaked preflight descriptor")
+
+    def test_lost_retirement_permission_keeps_admission_closed(self):
+        import os
+        from unittest.mock import Mock, patch
+
+        child, pool = Mock(pid=31), Mock()
+        child.poll.return_value = None
+        pool.close.return_value = child
+        record = Mock(pid=31, child=child)
+        self.owner._starts["zoro"] = record
+        with patch.object(os, "pidfd_open", side_effect=PermissionError("no handle")):
+            with self.assertRaisesRegex(PermissionError, "no handle"):
+                self.owner.retire(pool, "zoro", child, protected=True)
+        pool.close.assert_called_once_with("zoro")
+        self.assertIs(self.owner._starts["zoro"], record)
+        record.directory.rmdir.assert_not_called()
+
+    def test_worker_start_requires_protection_and_free_port(self):
+        from unittest.mock import patch
+
+        with patch.object(subprocess, "Popen") as launch:
+            for flag in (False, None, 1):
+                with self.assertRaises(PermissionError, msg="started without protection"):
+                    self.owner.start("zoro", protected=flag)
+            with self.assertRaises(ValueError, msg="started an unknown worker"):
+                self.owner.start("home", protected=True)
+            for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+                with self.subTest(kind=kind), socket.socket(socket.AF_INET, kind) as busy:
+                    busy.bind(self.owner.address("dmit"))
+                    if kind == socket.SOCK_STREAM:
+                        busy.listen()
+                    with self.assertRaises(PermissionError, msg="started over an occupied port"):
+                        self.owner.start("dmit", protected=True)
+            launch.assert_not_called()
+
+    def test_worker_gets_only_its_own_sealed_input(self):
+        import fcntl
+        import os
+        from unittest.mock import patch
+
+        addresses = set()
+
+        def inspect(argv, *, stdin, **kwargs):
+            self.assertEqual(argv[1:], ["-f", "-x", "-p", "-", "-c", "/proc/self/fd/0"])
+            self.assertTrue(kwargs["close_fds"] and kwargs["start_new_session"])
+            self.assertEqual(set(kwargs["env"]), {"PATH", "LC_ALL"})
+            seals = (fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+            self.assertEqual(fcntl.fcntl(stdin, fcntl.F_GET_SEALS) & seals, seals, "mutable input")
+            data = os.pread(stdin, os.fstat(stdin).st_size, 0)
+            self.assertTrue(data.endswith(self.routes.fragment(name)), "wrong worker fragment")
+            self.assertEqual(data.count(b"proxy-server "), 1)
+            host, port = self.owner.address(name)
+            self.assertEqual(host, self.runtime["_LOOPBACK"])
+            self.assertNotIn(port, (53, 6053, 7890, 7891))
+            self.assertEqual([s for s in data.splitlines() if s.startswith(b"bind")],
+                             [f"bind {host}:{port}".encode()])
+            addresses.add((host, port))
+            raise OSError("launch refused")
+
+        with patch.object(subprocess, "Popen", side_effect=inspect):
+            for name in ("zoro", "dmit"):
+                with self.assertRaisesRegex(OSError, "launch refused"):
+                    self.owner.start(name, protected=True)
+        self.assertEqual(len(addresses), 2, "workers share one port")
+
+    def test_worker_identity_requires_the_registered_child(self):
+        from unittest.mock import Mock
+
+        self.assertTrue(hasattr(self.owner, "identify"), "missing worker identity check")
+        child = Mock(pid=3)
+        with self.assertRaises(PermissionError, msg="accepted an inherited process"):
+            self.owner.identify("dmit", child, self.routes.fragment("dmit"))
+        child.poll.assert_not_called()
+
+    def test_worker_cannot_inherit_a_replaced_input(self):
+        from unittest.mock import Mock, patch
+
+        child = Mock(pid=31)
+        child.poll.return_value = None
+        fragment = self.routes.fragment("dmit")
+        proc = self.owner.identify.__globals__
+        record = Mock(pid=31, child=child, fragment=fragment, config=Mock(st_dev=5, st_ino=13))
+        same = Mock(st_dev=5, st_ino=13)
+        different = Mock(st_dev=5, st_ino=14)
+        self.owner._starts["dmit"] = record
+        with patch.object(self.owner, "_listener", return_value=7), patch.dict(
+                proc, _process_identity=lambda *args: (31, 8)):
+            with patch.object(Path, "stat", return_value=same):
+                initial = self.owner.identify("dmit", child, fragment)
+                self.assertTrue(initial)
+                with self.assertRaises(PermissionError, msg="accepted wrong fragment"):
+                    self.owner.identify("dmit", child, b"different")
+                other = Mock(pid=child.pid)
+                other.poll.return_value = None
+                with self.assertRaises(PermissionError, msg="accepted wrong handle"):
+                    self.owner.identify("dmit", other, fragment)
+                other.poll.assert_not_called()
+            for samples in ([different, same], [same, different]):
+                with self.subTest(inputs=samples), patch.object(Path, "stat", side_effect=samples):
+                    with self.assertRaises(PermissionError, msg="accepted different input"):
+                        self.owner.identify("dmit", child, fragment)
+            with patch.object(Path, "stat", return_value=same), patch.dict(
+                    proc, _process_identity=Mock(side_effect=[(31, 8), (31, 9)])):
+                with self.assertRaises(PermissionError, msg="accepted changed child"):
+                    self.owner.identify("dmit", child, fragment)
+
+    def test_failed_retirement_keeps_the_registration(self):
+        import os
+        from unittest.mock import Mock, patch
+
+        child = Mock(pid=31)
+        child.poll.return_value = None
+        pool = Mock()
+        record = Mock(pid=31, child=child, fragment=self.routes.fragment("zoro"))
+        self.owner._starts["zoro"] = record
+        events = []
+
+        def refuse(*args):
+            events.append("retire")
+            raise PermissionError("unconfirmed transport")
+
+        def close(name):
+            events.append("close")
+            return child
+
+        pool.close.side_effect = close
+        with patch.object(os, "pidfd_open", create=True, return_value=97), patch.object(os, "close") as release, \
+                patch.object(self.runtime["signal"], "pidfd_send_signal", create=True) as send, \
+                patch.object(self.owner, "identify", side_effect=lambda *args: events.append("identify")), \
+                patch.dict(self.owner.retire.__globals__, _resolver_streams=lambda *args: [(30333, 3)],
+                           _retire_stream=refuse):
+            with self.assertRaises(PermissionError, msg="unprotected retirement"):
+                self.owner.retire(pool, "zoro", child, protected=1)
+            self.assertEqual(events, [], "revoked before checking protection")
+            with self.assertRaises(PermissionError, msg="ignored retirement failure"):
+                self.owner.retire(pool, "zoro", child, protected=True)
+            self.assertEqual(events, ["close", "identify", "retire"], "unsafe retirement order")
+            send.assert_not_called()
+            release.assert_called_once_with(97)
+            self.assertIs(self.owner._starts["zoro"], record)
+            with self.assertRaises(PermissionError, msg="replacement after failed cleanup"):
+                self.owner.start("zoro", protected=True)
+
+    def test_worker_refuses_an_unverified_signal_target(self):
+        import os
+        from unittest.mock import Mock, patch
+
+        child = Mock(pid=31)
+        child.poll.return_value = None
+        pool = Mock()
+        pool.close.return_value = child
+        record = Mock(pid=31, child=child, fragment=self.routes.fragment("zoro"))
+        self.owner._starts["zoro"] = record
+        with patch.object(os, "pidfd_open", create=True, return_value=97), patch.object(os, "close"), \
+                patch.object(self.runtime["signal"], "pidfd_send_signal", create=True) as send, \
+                patch.dict(self.owner.retire.__globals__, _resolver_streams=lambda *args: [],
+                           _process_identity=Mock(side_effect=PermissionError("wrong executable"))):
+            with self.assertRaisesRegex(PermissionError, "wrong executable", msg="unchecked process signalled"):
+                self.owner.retire(pool, "zoro", child, protected=True)
+            send.assert_not_called()
+            self.assertIs(self.owner._starts["zoro"], record)
+
+    def test_retirement_checks_the_caller_before_signalling(self):
+        from unittest.mock import Mock
+
+        self.assertTrue(hasattr(self.owner, "retire"), "no worker shutdown")
+        pool, peer = Mock(), Mock(pid=37)
+        with self.assertRaises(PermissionError, msg="retired unknown process"):
+            self.owner.retire(pool, "zoro", peer, protected=True)
+        pool.close.assert_not_called()
+        peer.poll.assert_not_called()
+
+    def test_retirement_preserves_unverified_directory_and_allows_recheck(self):
+        import os
+        from unittest.mock import Mock, patch
+
+        child = Mock(pid=31)
+        child.poll.return_value = 0
+        pool = Mock()
+        pool.close.return_value = child
+        record = Mock(pid=31, child=child, created=Mock(st_dev=5, st_ino=13))
+        record.directory.lstat.side_effect = [Mock(st_dev=5, st_ino=14), record.created]
+        self.owner._starts["dmit"] = record
+        with patch.object(os, "pidfd_open", create=True) as signal_target:
+            with self.assertRaises(PermissionError, msg="removed unrelated directory"):
+                self.owner.retire(pool, "dmit", child, protected=True)
+            record.directory.rmdir.assert_not_called()
+            self.assertIs(self.owner._starts["dmit"], record)
+            self.owner.retire(pool, "dmit", child, protected=True)
+            record.directory.rmdir.assert_called_once_with()
+            signal_target.assert_not_called()
+        self.assertNotIn("dmit", self.owner._starts)
+        self.assertEqual(pool.close.call_count, 2)
+
+    def test_retirement_requires_an_exact_kernel_acknowledgement(self):
+        from unittest.mock import patch
+
+        diag = self.runtime["_diag"]
+        src = socket.inet_aton(self.runtime["_LOOPBACK"])
+        flow = struct.pack("!HH4s12x4s16x", 30997, self.routes.proxy_port("zoro"), src, src)
+        cookie = b"abcd5678"
+        request = struct.pack("=IHHII", 72, 21, 5, 1, 0)
+        ok = struct.pack("=IHHIIi", 36, 2, 256, 1, 73, 0) + request
+        with patch.object(socket, "socket") as create:
+            channel = create.return_value.__enter__.return_value
+            channel.getsockname.return_value = (73, 0)
+            channel.sendto.return_value = 72
+            with self.assertRaises(PermissionError, msg="unspecified cookie reached socket"):
+                diag(flow, b"\xff" * 8)
+            create.assert_not_called()
+            for reply, sender in ((ok, (17, 0)), (ok[:-1], (0, 0)), (ok[:16], (0, 0)),
+                                  (ok[:16] + struct.pack("=i", -1) + request, (0, 0))):
+                channel.recvfrom.return_value = reply, sender
+                with self.assertRaises(PermissionError, msg="unverified kernel reply"):
+                    diag(flow, cookie)
+            for index in (4, 8, 12, 24):
+                reply = bytearray(ok)
+                reply[index] ^= 1
+                channel.recvfrom.return_value = bytes(reply), (0, 0)
+                with self.assertRaises(PermissionError, msg="unmatched acknowledgement"):
+                    diag(flow, cookie)
+            channel.recvfrom.return_value = ok, (0, 0)
+            self.assertEqual(diag(flow, cookie), b"")
+            packet, target = channel.sendto.call_args.args
+            self.assertEqual(target, (0, 0))
+            self.assertEqual(packet[:16], request)
+            self.assertEqual(packet[24:], flow + cookie, "unbound retirement request")
+
+    def test_retirement_selects_only_owned_loopback_clients(self):
+        from unittest.mock import patch
+
+        self.assertIn("_resolver_streams", self.runtime, "no exclusive stream selection")
+        streams = self.runtime["_resolver_streams"]
+        port = self.routes.proxy_port("zoro")
+        local = self.runtime["_LOOPBACK"]
+        rows = [(local, 30001, local, port, 51), (local, 30002, local, port, 52),
+                (local, 30003, local, port, 53), (local, port, local, 30001, 54),
+                (local, 30004, local, port + 1, 55), (local, 30005, "other", port, 56),
+                ("other", 30006, local, port, 57)]
+        owners = {f"socket:[{ino}]": {13} for *_, ino in rows}
+        owners.update({"socket:[52]": {14}, "socket:[53]": {13, 14}})
+        with patch.dict(streams.__globals__, _established=lambda: iter(rows),
+                        _holders=lambda sockets: owners):
+            self.assertEqual(streams(13, port), [(30001, 51)], "unowned transport selected")
+            self.assertEqual(streams(14, port), [(30002, 52)])
+            owners.pop("socket:[51]")
+            self.assertEqual(streams(13, port), [], "unknown owner accepted")
+
+    def test_retirement_refuses_uncorrelated_socket(self):
+        from unittest.mock import Mock, patch
+
+        self.assertIn("_retire_stream", self.runtime, "no socket generation check")
+        retire = self.runtime["_retire_stream"]
+        proxy = self.routes.proxy_port("zoro")
+        addr = socket.inet_aton(self.runtime["_LOOPBACK"])
+        flow = struct.pack("!HH4s12x4s16x", 32100, proxy, addr, addr)
+        cookie = b"12345678"
+        client = Mock(pid=31)
+        client.poll.return_value = None
+        owner = {"socket:[123]": {31}}
+        valid = (bytes([socket.AF_INET, 1, 0, 0]) + flow + cookie + bytes(16)
+                 + struct.pack("=I", 123))
+        for bad in (valid[:-1], valid[:-4] + struct.pack("=I", 124),
+                    valid[:44] + b"\xff" * 8 + valid[52:], valid[:4] + bytes(40) + valid[44:],
+                    bytes([socket.AF_INET, 2]) + valid[2:], bytes([socket.AF_INET6]) + valid[1:]):
+            exchange = Mock(return_value=bad)
+            with self.subTest(sample=bad), patch.dict(retire.__globals__, _diag=exchange,
+                                                      _holders=lambda sockets: owner):
+                with self.assertRaises(PermissionError, msg="wrong kernel identity accepted"):
+                    retire(client, proxy, 32100, 123)
+                self.assertEqual(exchange.call_count, 1, "destroy requested after failed check")
+        for holders in ({"socket:[123]": {31, 32}}, {"socket:[123]": {32}}, {}):
+            exchange = Mock(return_value=valid)
+            with patch.dict(retire.__globals__, _diag=exchange, _holders=lambda sockets: holders):
+                with self.assertRaises(PermissionError, msg="changed socket owner accepted"):
+                    retire(client, proxy, 32100, 123)
+                self.assertEqual(exchange.call_count, 1)
+        exchange = Mock(side_effect=[valid, b""])
+        with patch.dict(retire.__globals__, _diag=exchange, _holders=lambda sockets: owner):
+            retire(client, proxy, 32100, 123)
+        self.assertEqual(exchange.call_args_list[0].args, (flow, None))
+        self.assertEqual(exchange.call_args_list[1].args, (flow, cookie), "lost socket cookie")
+
+    def test_worker_rejects_socket_drift(self):
+        import os
+        from unittest.mock import patch
+
+        self.assertTrue(hasattr(self.owner, "identify"), "missing worker identity check")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            host, port = self.owner.address("zoro")
+            sock.bind((host, port))
+            expected = os.fstat(sock.fileno()).st_ino
+            inspect = self.owner._listener
+            with patch.dict(inspect.__globals__, _holders=lambda rows: {"holder": {13}}):
+                self.assertEqual(inspect("zoro", 13), expected)
+                with self.assertRaises(PermissionError, msg="foreign listener accepted"):
+                    inspect("zoro", 14)
+            with patch.dict(inspect.__globals__, _holders=lambda rows: {"holder": {13, 14}}):
+                with self.assertRaises(PermissionError, msg="shared listener accepted"):
+                    inspect("zoro", 13)
+            read = inspect.__globals__["_listeners"]
+            rows = read({port}, dns=True)
+            address, inode = rows[port]
+            for first, last in ((type(address)(0), inode), (address, inode + 1)):
+                samples = iter([{port: (first, inode)}, {port: (first, last)}])
+                with patch.dict(inspect.__globals__, _listeners=lambda *a, **kw: next(samples),
+                                _holders=lambda rows: {"holder": {13}}):
+                    with self.assertRaises(PermissionError, msg="listener drift accepted"):
+                        inspect("zoro", 13)
 
 
 class ResolverOwnership(unittest.TestCase):

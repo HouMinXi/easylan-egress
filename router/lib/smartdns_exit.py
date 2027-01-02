@@ -335,6 +335,10 @@ class ResolverRoutes:
         from types import MappingProxyType
 
         self._epoch, ca, group, domains = _dual_settings(model, ca_file)
+        # The combined format predates worker admission. Do not publish a
+        # pin that the DNS encoder cannot put on the wire.
+        for suffix in domains:
+            build_dns_query(suffix, "A", 0)
         self._general = group.removeprefix("general_")
         self._domains = MappingProxyType(domains)
         fragments = {}
