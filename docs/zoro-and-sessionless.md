@@ -299,6 +299,35 @@ The checks do not prove permission to stop a child or close a connection.
 Verify complete process visibility, access to the child and support for `SOCK_DESTROY` on the target.
 The caller still supplies the public listener, traffic filters and protected probes. The installer does not enable this interface.
 
+### Forward non-domestic UDP questions
+
+Use [ResolverEntry](../router/lib/smartdns_exit.py) behind the local forwarder in router rule mode.
+Keep the public service on port `6053` and handle local and domestic names separately.
+The entry does not create the listener, install a filter or handle TCP.
+
+1. Restrict access to the local forwarder. Bind an unconnected, nonblocking UDP socket to a separate IPv4 loopback port.
+2. Pass that socket to `ResolverEntry(listener, controller, address=owner.address)`.
+   Use the same trusted owner for `address` and `controller` identification. Do not supply a separate port map.
+3. Call `step(wait)` from one event loop. Specify the maximum wait in seconds. The default is zero.
+   Keep the listener and its settings unchanged. Call `close()` before you close the listener.
+
+The entry accepts one Internet question with an optional extension record. It discards malformed and unsupported queries.
+Use ASCII names with letters, digits, hyphens or underscores in each label.
+
+Each pending query uses its own socket to the selected worker. The entry checks the reply identifier, question and record boundaries.
+It restores the client identifier and returns the reply to the original address and port.
+The worker handles the answer content. A negative answer is a valid reply.
+
+Each exit has a separate `limit` of 64 pending queries by default. Use an integer from 1 through 256.
+The default `timeout` is five seconds from receipt. Use a positive value of at most 30 seconds.
+
+The entry ignores mismatched replies. On refusal, overload or expiry, it attempts one server failure reply (`SERVFAIL`).
+It does not repeat an uncertain client write or retry through the other worker.
+
+An entry timeout does not cancel work inside SmartDNS. The worker can retry on its own exit after the client receives a failure.
+To isolate an exit, revoke admission and retire that worker under protection as described above.
+Closing the entry discards pending replies but leaves the listener and workers with their owners.
+
 ### Guarded DNS transition
 
 The installed watchdog exposes `--dns-transition ACTION CLEARANCE`, where `ACTION` is `apply` (Surflare to retired), `rollback` (retired to Surflare), or `reconcile` (read back an outstanding attempt). This entry changes only DNS enforcement and the installed selection; it does not stop exits, remove temporary protection, or establish whole-router readiness.

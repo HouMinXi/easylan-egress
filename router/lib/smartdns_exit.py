@@ -3,13 +3,69 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import os
+import re
+import selectors
 import socket
 import struct
-from typing import Any
+import time
+from typing import Any, NamedTuple
 
 QTYPE_MAP = {"A": 1, "AAAA": 28}
+_LABEL = re.compile(r"[a-z0-9_-]{1,63}")
+
+
+def _read_name(packet, pos, limit, names):
+    labels, offsets = [], []
+    while True:
+        if pos >= limit:
+            raise ValueError("incomplete name")
+        start = pos
+        size = packet[pos]
+        pos += 1
+        if size & 0xC0 == 0xC0:
+            if pos >= limit:
+                raise ValueError("incomplete pointer")
+            target = ((size & 0x3F) << 8) | packet[pos]
+            if target >= start or target not in names:
+                raise ValueError("pointer is not a prior name boundary")
+            offsets.append((start, len(labels)))
+            labels.extend(names[target])
+            pos += 1
+            break
+        if size > 63 or pos + size > limit:
+            raise ValueError("invalid label")
+        offsets.append((start, len(labels)))
+        if not size:
+            break
+        labels.append(packet[pos:pos + size].lower())
+        pos += size
+    if sum(len(label) + 1 for label in labels) + 1 > 255:
+        raise ValueError("expanded name too long")
+    name = tuple(labels)
+    for offset, index in offsets:
+        names[offset] = name[index:]
+    return name, pos
+
+
+def _record(packet, pos, names):
+    owner, pos = _read_name(packet, pos, len(packet), names)
+    if pos + 10 > len(packet):
+        raise ValueError("incomplete record header")
+    kind, cls, ttl, size = struct.unpack_from(">HHIH", packet, pos)
+    pos += 10
+    if pos + size > len(packet):
+        raise ValueError("incomplete record data")
+    return owner, kind, cls, ttl, pos, pos + size
+
+
+def _same_question(packet, question):
+    # Only the labels are case insensitive. Type and class are binary fields.
+    end = 12 + len(question)
+    return (packet[12:end - 4].lower() == question[:-4].lower()
+            and packet[end - 4:end] == question[-4:])
 
 
 def parse_dns_response(
@@ -35,7 +91,7 @@ def parse_dns_response(
     if packet[:2] != struct.pack(">H", expected_txid):
         result["error"] = "txid_mismatch"
         return result
-    if packet[12:end].lower() != question.lower():
+    if not _same_question(packet, question):
         result["error"] = "question_mismatch"
         return result
     flags, questions, answers = struct.unpack_from(">3H", packet, 2)
@@ -49,60 +105,21 @@ def parse_dns_response(
         return result
     names = {}
 
-    def read_name(pos, limit):
-        labels, offsets = [], []
-        while True:
-            if pos >= limit:
-                raise ValueError("incomplete name")
-            start = pos
-            size = packet[pos]
-            pos += 1
-            if size & 0xC0 == 0xC0:
-                if pos >= limit:
-                    raise ValueError("incomplete pointer")
-                target = ((size & 0x3F) << 8) | packet[pos]
-                if target >= start or target not in names:
-                    raise ValueError("pointer is not a prior name boundary")
-                offsets.append((start, len(labels)))
-                labels.extend(names[target])
-                pos += 1
-                break
-            if size > 63 or pos + size > limit:
-                raise ValueError("invalid label")
-            offsets.append((start, len(labels)))
-            if not size:
-                break
-            labels.append(packet[pos:pos + size].lower())
-            pos += size
-        if sum(len(label) + 1 for label in labels) + 1 > 255:
-            raise ValueError("expanded name too long")
-        name = tuple(labels)
-        for offset, index in offsets:
-            names[offset] = name[index:]
-        return name, pos
-
     try:
-        queried, question_end = read_name(12, end - 4)
+        queried, question_end = _read_name(packet, 12, end - 4, names)
         if question_end != end - 4:
             raise ValueError("invalid question name")
         pos = end
         addresses, aliases = {}, {}
         for _ in range(answers):
-            owner, pos = read_name(pos, len(packet))
-            if pos + 10 > len(packet):
-                raise ValueError("incomplete record header")
-            kind, cls, ttl, size = struct.unpack_from(">HHIH", packet, pos)
-            pos += 10
-            data_end = pos + size
-            if data_end > len(packet):
-                raise ValueError("incomplete record data")
+            owner, kind, cls, ttl, pos, data_end = _record(packet, pos, names)
             if cls == 1 and kind == expected_code:
-                if size != (4 if kind == 1 else 16):
+                if data_end - pos != (4 if kind == 1 else 16):
                     raise ValueError("invalid address record size")
                 address = str(ipaddress.ip_address(packet[pos:data_end]))
                 addresses.setdefault(owner, []).append((address, ttl))
             elif cls == 1 and kind == 5:
-                target, target_end = read_name(pos, data_end)
+                target, target_end = _read_name(packet, pos, data_end, names)
                 if target_end != data_end:
                     raise ValueError("trailing CNAME data")
                 if owner in aliases and aliases[owner] != target:
@@ -214,8 +231,6 @@ def render(mode: str, ca_file: str) -> bytes:
 
 def compute_pin_domain_groups(model: dict) -> dict:
     """Derive account groups from labels, never from the names of the pins."""
-    import re
-
     if not isinstance(model, dict) or not isinstance(model.get("pins"), dict):
         raise ValueError("invalid pins")
     domains = model.get("protected_domains")
@@ -364,13 +379,10 @@ class ResolverRoutes:
 
     def classify(self, qname):
         """Return the assigned exit and whether the name is pinned."""
-        import re
-
         if not isinstance(qname, str) or not qname.isascii():
             raise ValueError("invalid DNS name")
         suffix = qname.removesuffix(".").lower()
-        if len(suffix) > 253 or any(not re.fullmatch(r"[a-z0-9_-]{1,63}", label)
-                                    for label in suffix.split(".")):
+        if len(suffix) > 253 or any(not _LABEL.fullmatch(label) for label in suffix.split(".")):
             raise ValueError("invalid DNS name")
         while suffix:
             if suffix in self._domains:
@@ -380,6 +392,244 @@ class ResolverRoutes:
 
     def destination(self, qname):
         return self.classify(qname)[0]
+
+
+def _check_options(packet, pos, end):
+    while pos < end:
+        if pos + 4 > end:
+            raise ValueError("short option")
+        pos += 4 + struct.unpack_from("!H", packet, pos + 2)[0]
+    if pos != end:
+        raise ValueError("invalid option length")
+
+
+def _wire_question(packet):
+    if len(packet) < 12:
+        raise ValueError("short query")
+    flags, count, answers, authority, extra = struct.unpack_from("!5H", packet, 2)
+    if flags & ~0x0130 or count != 1 or answers or authority or extra > 1:
+        raise ValueError("invalid query header")
+    labels, pos = _read_name(packet, 12, len(packet), {})
+    # Validate each label before joining: a literal dot is not a suffix boundary.
+    parts = [label.decode("ascii") for label in labels]
+    if not parts or any(not _LABEL.fullmatch(part) for part in parts) or pos + 4 > len(packet):
+        raise ValueError("invalid question")
+    kind, cls = struct.unpack_from("!HH", packet, pos)
+    if cls != 1 or kind in (0, 41, 249, 250, 251, 252, 253, 254, 65535):
+        raise ValueError("unsupported question")
+    pos += 4
+    end = pos
+    if extra:
+        owner, kind, _, ttl, start, pos = _record(packet, pos, {})
+        if owner or kind != 41 or ttl & ~0x8000:
+            raise ValueError("invalid extension")
+        _check_options(packet, start, pos)
+    if pos != len(packet):
+        raise ValueError("trailing query data")
+    return ".".join(parts), end
+
+
+def _check_record_data(packet, names, kind, start, end):
+    if kind in (1, 28) and end - start != (4 if kind == 1 else 16):
+        raise ValueError("invalid address record size")
+    # A later owner may point into the preceding NS or MX record. Track
+    # only actual name fields, never guess boundaries in opaque record data.
+    if kind in (2, 5, 6, 12, 15, 33, 39):
+        start += {15: 2, 33: 6}.get(kind, 0)
+        _, pos = _read_name(packet, start, end, names)
+        if kind == 6:
+            _, pos = _read_name(packet, pos, end, names)
+            pos += 20
+        if pos != end:
+            raise ValueError("invalid name record size")
+
+
+def _matches_reply(reply, query, end):
+    if len(reply) < end or reply[:2] != query[:2]:
+        return False
+    flags, count, answers, authority, extra = struct.unpack_from("!5H", reply, 2)
+    if flags & 0xF840 != 0x8000 or count != 1:
+        return False
+    if not _same_question(reply, query[12:end]):
+        return False
+    names = {}
+    _, pos = _read_name(reply, 12, end - 4, names)
+    pos += 4
+    seen_opt = False
+    for index in range(answers + authority + extra):
+        owner, kind, cls, _, start, pos = _record(reply, pos, names)
+        if kind == 41:
+            if owner or seen_opt or index < answers + authority:
+                return False
+            _check_options(reply, start, pos)
+            seen_opt = True
+        elif cls == 1:
+            _check_record_data(reply, names, kind, start, pos)
+    return pos == len(reply)
+
+
+class _Pending(NamedTuple):
+    lookup: Any
+    client: tuple
+    client_id: bytes
+    query: bytes
+    end: int
+    deadline: float
+    exit: str
+
+
+class ResolverEntry:
+    """Dispatch non-domestic queries from a caller-owned local datagram socket.
+
+    A single event loop owns step and close. Use the same process owner for
+    address and controller identification. Each exit has its own pending limit.
+    """
+
+    def __init__(self, listener, controller, *, address, timeout=5, limit=64, clock=time.monotonic):
+        if type(timeout) not in (float, int) or not 0 < timeout <= 30:
+            raise ValueError("invalid query timeout")
+        if type(limit) is not int or not 1 <= limit <= 256:
+            raise ValueError("invalid pending limit")
+        if (listener.family != socket.AF_INET or listener.type != socket.SOCK_DGRAM
+                or listener.getblocking()):
+            raise ValueError("expected nonblocking IPv4 UDP listener")
+        try:
+            listener.getpeername()
+        except OSError as exc:
+            if exc.errno != errno.ENOTCONN:
+                raise
+        else:
+            raise ValueError("connected listener")
+        self._addresses = {name: address(name) for name in _PROXIES}
+        ports = {6053}
+        for endpoint in (listener.getsockname(), *self._addresses.values()):
+            if (type(endpoint) is not tuple or len(endpoint) != 2 or endpoint[0] != _LOOPBACK
+                    or type(endpoint[1]) is not int or not 1 <= endpoint[1] <= 65535
+                    or endpoint[1] in ports):
+                raise ValueError("expected distinct private DNS ports")
+            ports.add(endpoint[1])
+        self._front = listener
+        self._pool = controller
+        self._limit = limit
+        self._timeout = timeout
+        self._clock = clock
+        self._pending = {}
+        self._events = selectors.DefaultSelector()
+        try:
+            self._events.register(listener, selectors.EVENT_READ)
+        except BaseException:
+            self._events.close()
+            raise
+
+    def close(self):
+        self._events.close()
+        for upstream in self._pending:
+            upstream.close()
+        self._pending.clear()
+
+    def _fail(self, client, original_id, query, end):
+        # Echo only the question, RD and CD. Do not copy EDNS options.
+        flags = 0x8082 | (struct.unpack_from("!H", query, 2)[0] & 0x0110)
+        error = original_id + struct.pack("!5H", flags, 1, 0, 0, 0) + query[12:end]
+        try:
+            self._front.sendto(error, socket.MSG_DONTWAIT, client)
+        except OSError:
+            # A client may already have gone away. Never queue a second write.
+            pass
+
+    def _check_time(self, deadline):
+        if not self._clock() < deadline:
+            raise TimeoutError("expired DNS lookup")
+
+    def _receive(self):
+        try:
+            packet, client = self._front.recvfrom(65535, socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            return
+        deadline = self._clock() + self._timeout
+        try:
+            domain, end = _wire_question(packet)
+        except ValueError:
+            return
+
+        def send(name, child):
+            if sum(p.exit == name for p in self._pending.values()) >= self._limit:
+                raise BlockingIOError("resolver busy")
+            upstream.connect(self._addresses[name])
+            self._check_time(deadline)
+            if upstream.send(query) != len(query):
+                raise OSError("short DNS request")
+            return name
+
+        upstream = None
+        try:
+            lookup = self._pool.begin(domain)
+            upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            upstream.setblocking(False)
+            query = os.urandom(2) + packet[2:]
+            name = lookup.send(send)
+            self._events.register(upstream, selectors.EVENT_READ)
+            self._pending[upstream] = _Pending(lookup, client, packet[:2], query, end, deadline, name)
+        except (OSError, ValueError):
+            self._fail(client, packet[:2], packet, end)
+        finally:
+            if upstream is not None and upstream not in self._pending:
+                upstream.close()
+
+    def _remove(self, upstream):
+        del self._pending[upstream]
+        with upstream:
+            self._events.unregister(upstream)
+
+    def _finish(self, upstream):
+        pending = self._pending[upstream]
+        try:
+            reply = upstream.recv(65535)
+            if not _matches_reply(reply, pending.query, pending.end):
+                return
+        except (BlockingIOError, ValueError):
+            return
+        except OSError:
+            reply = None
+        self._remove(upstream)
+        if reply is not None:
+            answer = pending.client_id + reply[2:]
+            attempted = False
+
+            def deliver(name, child):
+                nonlocal attempted
+                self._check_time(pending.deadline)
+                attempted = True
+                self._front.sendto(answer, socket.MSG_DONTWAIT, pending.client)
+
+            try:
+                pending.lookup.reply(deliver)
+                return
+            except (OSError, ValueError):
+                if attempted:
+                    return
+        self._fail(pending.client, pending.client_id, pending.query, pending.end)
+
+    def _expire(self):
+        now = self._clock()
+        for upstream, pending in list(self._pending.items()):
+            if not now < pending.deadline:
+                self._remove(upstream)
+                self._fail(pending.client, pending.client_id, pending.query, pending.end)
+
+    def step(self, wait=0):
+        """Process one readiness batch without waiting under the policy lock."""
+        if self._pending:
+            earliest = min(p.deadline for p in self._pending.values())
+            wait = min(wait, max(0, earliest - self._clock()))
+        events = self._events.select(wait)
+        self._expire()
+        for key, _ in events:
+            if key.fileobj is self._front:
+                self._receive()
+            elif key.fileobj in self._pending:
+                self._finish(key.fileobj)
+        self._expire()
 
 
 def dns_domain_groups_path(policy_store):
@@ -598,7 +848,6 @@ def inspect_enrollment(
 
 def _check_dual_site(rendered, conf_dir, domains):
     """Check site directives outside the generated fragment under the policy lock."""
-    import re
     import shlex
     from pathlib import Path
 
