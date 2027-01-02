@@ -2918,6 +2918,7 @@ class ResolverOwnership(unittest.TestCase):
         self.addCleanup(proc.stop)
         self.assertIn("ResolverController", tuple(admission), "no resolver retirement boundary")
         self.routes = helper["ResolverRoutes"]
+        self.dns = helper
         self.model = SelectedExit.dual_model(self)
         self.owners = {}
         self.children = {"zoro": self.Child(11), "dmit": self.Child(12)}
@@ -2949,6 +2950,410 @@ class ResolverOwnership(unittest.TestCase):
 
     def sent(self, name, child):
         self.calls.append((name, child.pid))
+
+    def channel(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.bind((self.dns["_LOOPBACK"], 0))
+        sock.settimeout(1)
+        return sock
+
+    def entry(self, **options):
+        self.start_pair()
+        self.front = self.channel()
+        self.front.setblocking(False)
+        self.workers = {name: self.channel() for name in self.children}
+        self.assertIn("ResolverEntry", self.dns.keys(), "no datagram entry for the controller")
+        entry = self.dns["ResolverEntry"](
+            self.front, self.pool, address=lambda name: self.workers[name].getsockname(), **options
+        )
+        self.addCleanup(entry.close)
+        return entry
+
+    def dispatch(self, entry, packet):
+        client = self.channel()
+        client.connect(self.front.getsockname())
+        client.send(packet)
+        entry.step(0.1)
+        return client
+
+    @staticmethod
+    def answer(request, marker):
+        return (request[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + request[12:]
+                + struct.pack("!HHHIH4B", 0xc00c, 1, 1, 12, 4, 192, 0, 2, marker))
+
+    def test_entry_routes_the_wire_question_and_keeps_clients_separate(self):
+        entry = self.entry()
+        pending = []
+        cases = (("x.Beta.Example", "dmit"), ("y.alpha.example", "zoro"),
+                 ("x.Beta.Example", "dmit"), ("other.example", "zoro"))
+        for i, (domain, name) in enumerate(cases, 1):
+            packet = self.dns["build_dns_query"](domain, "A", 42)
+            client = self.channel()
+            client.sendto(packet, self.front.getsockname())
+            entry.step(0.1)
+            worker = self.workers[name]
+            self.assert_quiet(*(sock for sock in self.workers.values() if sock is not worker))
+            query, target = worker.recvfrom(4096)
+            self.assertEqual(query[2:], packet[2:], "question changed during dispatch")
+            pending.append((client, worker, target, query, packet, i))
+        self.assertEqual(len({p[2] for p in pending}), 4, "client queries share a socket")
+        for client, worker, target, query, packet, i in reversed(pending):
+            worker.sendto(self.answer(query, i), target)
+            entry.step(0.1)
+            self.assert_quiet(*(p[0] for p in pending if p[0] is not client))
+            self.assertEqual(client.recvfrom(4096), (self.answer(packet, i), self.front.getsockname()),
+                             "reply went to wrong client")
+
+    def assert_quiet(self, *sockets):
+        import select
+
+        unexpected = [sock.recvfrom(65535) for sock in select.select(sockets, [], [], 0)[0]]
+        self.assertEqual(unexpected, [], "unexpected datagram")
+
+    def test_entry_checks_wire_labels_and_query_framing_before_admission(self):
+        from unittest.mock import patch
+
+        entry = self.entry()
+        q = self.dns["build_dns_query"]("beta.example", "A", 62)
+        opt = struct.pack("!BHHIH", 0, 41, 1232, 0x8000, 0)
+        single = q[:10] + b"\0\1" + q[12:]
+        bad = [q[:11], q[:-1], q + b"\0", q[:12] + b"\0" + q[-4:],
+               q[:12] + b"\x0cbeta.example\0" + q[-4:],
+               q[:12] + b"\x40" + b"a" * 64 + q[12:], q[:12] + b"\xc0\x0c" + q[-4:],
+               q[:12] + b"\x01\xff" + q[12:], q[:12] + b"\x01 " + q[12:],
+               q[:12] + (b"\x3f" + b"z" * 63) * 4 + b"\0" + q[-4:],
+               q[:-2] + b"\0\3", q[:-4] + b"\0\0\0\1", q[:-4] + b"\0\xfc\0\1",
+               q[:4] + b"\0\2" + q[6:] + q[12:], q[:6] + b"\0\1" + q[8:],
+               q[:8] + b"\0\1" + q[10:], single, single + opt[:-1],
+               single + opt + b"x", single + b"\0\0\1" + opt[3:],
+               single + opt[:-2] + b"\0\3abc", single + opt[:-2] + b"\0\4\0\1\0\1"]
+        bad.extend(q[:2] + struct.pack("!H", flags) + q[4:]
+                   for flags in (0x8100, 0x0900, 0x0300, 0x0140, 0x0103))
+        with patch.object(self.pool, "begin", wraps=self.pool.begin) as admit:
+            for index, packet in enumerate(bad):
+                with self.subTest(index=index):
+                    client = self.dispatch(entry, packet)
+                    self.assert_quiet(client, *self.workers.values())
+            self.assertEqual(admit.call_count, 0, "malformed query reached admission")
+        extended = single + opt[:-2] + b"\0\x06\0\x0c\0\x02\0\0"
+        self.dispatch(entry, extended)
+        self.assertEqual(self.workers["dmit"].recv(4096)[2:], extended[2:])
+
+    def test_entry_matches_reply_to_socket_id_question_and_type(self):
+        entry = self.entry()
+        q = self.dns["build_dns_query"]("beta.example", "A", 55)
+        resolver = self.workers["dmit"]
+        variants = (lambda r: r[:10], lambda r: bytes([r[0] ^ 1]) + r[1:],
+                    lambda r: r.replace(b"beta", b"zeta"), lambda r: r[:2] + q[2:],
+                    lambda r: r[:4] + b"\0\2" + r[6:], lambda r: r[:2] + b"\x89\x80" + r[4:],
+                    lambda r: r[:-1], lambda r: r + b"x",
+                    lambda r: r[:len(q)-4] + b"\0!" + r[len(q)-2:],
+                    lambda r: r[:len(q)-2] + b"\0!" + r[len(q):], None)
+        for index, change in enumerate(variants):
+            with self.subTest(index=index):
+                client = self.dispatch(entry, q)
+                wire, target = resolver.recvfrom(4096)
+                ok = self.answer(wire, 33)
+                if change is None:
+                    self.workers["zoro"].sendto(ok, target)
+                else:
+                    resolver.sendto(change(ok), target)
+                entry.step(0)
+                self.assert_quiet(client)
+                resolver.sendto(ok.replace(b"beta", b"BETA"), target)
+                entry.step(0.1)
+                self.assertEqual(client.recv(4096), self.answer(q, 33).replace(b"beta", b"BETA"))
+
+    def test_entry_returns_negative_and_non_address_replies(self):
+        entry = self.entry()
+        for rcode, kind in ((0, 65), (3, 28), (2, 1), (5, 16)):
+            with self.subTest(rcode=rcode, kind=kind):
+                packet = struct.pack("!6H", 99, 0x0110, 1, 0, 0, 0) + qname("x.alpha.example")
+                packet += struct.pack("!HH", kind, 1)
+                client = self.dispatch(entry, packet)
+                server = self.workers["zoro"]
+                query, target = server.recvfrom(4096)
+                answer = struct.pack("!H", 0x8190 | rcode) + packet[4:]
+                server.sendto(query[:2] + answer, target)
+                entry.step(0.1)
+                self.assertEqual(client.recv(4096), packet[:2] + answer)
+
+    def assert_refused(self, client, packet):
+        import select
+
+        self.assertTrue(select.select([client], [], [], 0)[0], "no explicit failure")
+        expected = packet[:2] + struct.pack("!5H", 0x8182, 1, 0, 0, 0) + packet[12:]
+        self.assertEqual(client.recv(4096), expected, "stale answer reached client")
+        self.assert_quiet(client)
+
+    def test_entry_refuses_closed_and_replaced_workers(self):
+        entry = self.entry()
+        for name, domain in (("dmit", "beta.example"), ("zoro", "alpha.example")):
+            q = self.dns["build_dns_query"](domain, "A", 42)
+            client = self.dispatch(entry, q)
+            server = self.workers[name]
+            wire, source = server.recvfrom(4096)
+            self.pool.close(name).status = 0
+            blocked = self.dispatch(entry, q)
+            self.assert_refused(blocked, q)
+            self.assert_quiet(*self.workers.values())
+            new = self.Child(100 + self.children[name].pid)
+            self.attach(name, new)
+            self.assertFalse(self.observe(name, new, 3))
+            self.assert_refused(self.dispatch(entry, q), q)
+            self.assertTrue(self.observe(name, new, 4))
+            server.sendto(self.answer(wire, 1), source)
+            entry.step(0.1)
+            self.assert_refused(client, q)
+            fresh = self.dispatch(entry, q)
+            wire, source = server.recvfrom(4096)
+            server.sendto(self.answer(wire, 2), source)
+            entry.step(0.1)
+            self.assertEqual(fresh.recv(4096), self.answer(q, 2))
+
+    def test_entry_checks_policy_during_both_writes(self):
+        from unittest.mock import patch
+
+        entry = self.entry()
+        ordinary = self.dns["build_dns_query"]("ordinary.example", "A", 44)
+        fixed = self.dns["build_dns_query"]("alpha.example", "A", 44)
+        server = self.workers["zoro"]
+        first = self.dispatch(entry, ordinary)
+        sent, old = server.recvfrom(4096)
+        peer = self.dispatch(entry, fixed)
+        pinned, addr = server.recvfrom(4096)
+        begin = self.pool.begin
+
+        def change(domain):
+            pending = begin(domain)
+            self.model["policy_epoch"] += 1
+            self.model["diversion"]["state"] = "ACTIVE"
+            self.pool.publish(self.policy())
+            return pending
+
+        with patch.object(self.pool, "begin", side_effect=change):
+            self.assert_refused(self.dispatch(entry, ordinary), ordinary)
+        self.assert_quiet(*self.workers.values())
+        server.sendto(self.answer(sent, 1), old)
+        server.sendto(self.answer(pinned, 2), addr)
+        entry.step(0.1)
+        self.assert_refused(first, ordinary)
+        self.assertEqual(peer.recv(4096), self.answer(fixed, 2), "pin interrupted by diversion")
+        self.dispatch(entry, ordinary)
+        self.assertEqual(self.workers["dmit"].recv(4096)[2:], ordinary[2:])
+
+    def test_entry_caps_each_exit_and_reclaims_expired_sockets(self):
+        from unittest.mock import patch
+
+        clock = [1.0]
+        entry = self.entry(limit=1, timeout=2, clock=lambda: clock[0])
+        q = self.dns["build_dns_query"]("alpha.example", "A", 82)
+        first = self.dispatch(entry, q)
+        server = self.workers["zoro"]
+        request, target = server.recvfrom(4096)
+        self.assert_refused(self.dispatch(entry, q), q)
+        self.assert_quiet(*self.workers.values())
+        other = self.dns["build_dns_query"]("beta.example", "A", 83)
+        client = self.dispatch(entry, other)
+        peer = self.workers["dmit"]
+        wire, addr = peer.recvfrom(4096)
+        peer.sendto(self.answer(wire, 3), addr)
+        entry.step(0.1)
+        self.assertEqual(client.recv(4096), self.answer(other, 3))
+        clock[0] = 2.9
+        with patch.object(entry._events, "select", return_value=[]) as wait:
+            entry.step(5)
+            self.assertAlmostEqual(wait.call_args.args[0], .1)
+        server.sendto(self.answer(request, 4), target)
+        clock[0] = 3.0
+        entry.step(0)
+        self.assert_refused(first, q)
+        self.assert_quiet(server)
+        self.dispatch(entry, q)
+        self.assertEqual(server.recv(4096)[2:], q[2:], "expired slot not reclaimed")
+
+    def test_entry_rechecks_deadline_after_identity(self):
+        from unittest.mock import patch
+
+        clock = [1.0]
+        entry = self.entry(timeout=1, clock=lambda: clock[0])
+        q = self.dns["build_dns_query"]("beta.example", "A", 42)
+        server = self.workers["dmit"]
+
+        def slow_check(*args):
+            clock[0] += 1
+            return self.identify(*args)
+
+        with patch.object(self.pool, "_identify", side_effect=slow_check):
+            self.assert_refused(self.dispatch(entry, q), q)
+        self.assert_quiet(server)
+        client = self.dispatch(entry, q)
+        wire, addr = server.recvfrom(4096)
+        server.sendto(self.answer(wire, 3), addr)
+        with patch.object(self.pool, "_identify", side_effect=slow_check):
+            entry.step(0.1)
+        self.assert_refused(client, q)
+
+    def test_entry_requires_separate_local_nonblocking_endpoints(self):
+        factory = self.dns["ResolverEntry"]
+        loopback = self.dns["_LOOPBACK"]
+        front = self.channel()
+        address = {"zoro": (loopback, 16053), "dmit": (loopback, 16054)}.get
+
+        def reject(listener, lookup, **options):
+            with self.assertRaises(ValueError, msg="unsafe entry accepted"):
+                entry = factory(listener, self.pool, address=lookup, **options)
+                entry.close()
+
+        reject(front, address)
+        front.setblocking(False)
+        for target in ((loopback, 16054), (loopback, 6053), front.getsockname(),
+                       ("localhost", 16053), (loopback, 0), (loopback, True)):
+            with self.subTest(target=target):
+                reject(front, lambda name: target if name == "zoro" else address(name))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as wildcard:
+            wildcard.bind(("", 0))
+            wildcard.setblocking(False)
+            reject(wildcard, address)
+        for option, values in (("timeout", [False, 0, -1, float("nan"), float("inf"), 31]),
+                               ("limit", [True, 0, 1.5, 257])):
+            for value in values:
+                with self.subTest(option=option, value=value):
+                    reject(front, address, **{option: value})
+        front.connect(address("zoro"))
+        reject(front, address)
+
+    def test_entry_silent_worker_timeout_and_close(self):
+        now = [0.0]
+        entry = self.entry(timeout=2, clock=lambda: now[0])
+        q = self.dns["build_dns_query"]("beta.example", "AAAA", 7)
+        first = self.dispatch(entry, q)
+        server = self.workers["dmit"]
+        wire, target = server.recvfrom(4096)
+        now[0] = 2
+        entry.step(0)
+        self.assert_refused(first, q)
+        server.sendto(wire[:2] + b"\x81\x83" + wire[4:], target)
+        entry.step(0)
+        self.assert_quiet(first)
+        self.dispatch(entry, q)
+        _, port = server.recvfrom(4096)
+        entry.close()
+        entry.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as check:
+            check.bind(port)
+        self.assertGreaterEqual(self.front.fileno(), 0, "closed the caller's listener")
+
+    def test_entry_expired_slot_does_not_refuse_a_fresh_request(self):
+        now = [0.0]
+        entry = self.entry(limit=1, timeout=2, clock=lambda: now[0])
+        q = self.dns["build_dns_query"]("alpha.example", "A", 77)
+        stale = self.dispatch(entry, q)
+        server = self.workers["zoro"]
+        server.recv(4096)
+        now[0] = 2
+        fresh = self.dispatch(entry, q)
+        self.assert_refused(stale, q)
+        self.assert_quiet(fresh)
+        wire, target = server.recvfrom(4096)
+        server.sendto(self.answer(wire, 6), target)
+        entry.step(.1)
+        self.assertEqual(fresh.recv(4096), self.answer(q, 6))
+
+    def test_entry_ignores_malformed_records_before_a_valid_answer(self):
+        entry = self.entry()
+        q = self.dns["build_dns_query"]("beta.example", "A", 80)
+        server = self.workers["dmit"]
+        opt = struct.pack("!BHHIH", 0, 41, 1232, 0, 0)
+        reply = self.answer(q, 1)
+        extra = reply[:10] + b"\0\1" + reply[12:]
+        for index, malformed in enumerate((reply[:-6] + b"\0\3abc",
+                                           extra + opt[:-2] + b"\0\4\0\1\0\1",
+                                           extra + b"\xc0\x0c" + opt[1:],
+                                           reply[:10] + b"\0\2" + reply[12:] + opt * 2,
+                                           reply[:len(q)] + opt)):
+            with self.subTest(index=index):
+                client = self.dispatch(entry, q)
+                wire, target = server.recvfrom(4096)
+                server.sendto(wire[:2] + malformed[2:], target)
+                entry.step(0.1)
+                self.assert_quiet(client)
+                server.sendto(self.answer(wire, 1), target)
+                entry.step(0.1)
+                self.assertEqual(client.recv(4096), reply)
+
+    def test_entry_preserves_complete_referrals_and_binary_types(self):
+        import select
+
+        entry = self.entry()
+        server = self.workers["zoro"]
+        packet = struct.pack("!6H", 81, 0x0100, 1, 0, 0, 0)
+        packet += qname("alpha.example") + struct.pack("!HH", 65, 1)
+        client = self.dispatch(entry, packet)
+        wire, target = server.recvfrom(4096)
+        # Type 65 and 97 differ only in the ASCII case bit. Only names may fold.
+        server.sendto(wire[:2] + b"\x81\x83" + wire[4:-4] + struct.pack("!HH", 97, 1), target)
+        entry.step(0.1)
+        self.assert_quiet(client)
+        answer = struct.pack("!5H", 0x8180, 1, 0, 1, 1) + packet[12:]
+        target_name = b"\x02ns\xc0\x0c"
+        answer += struct.pack("!HHHIH", 0xc00c, 2, 1, 60, len(target_name))
+        owner = 0xc000 + 2 + len(answer)
+        answer += target_name + struct.pack("!HHHIH4B", owner, 1, 1, 60, 4, 192, 0, 2, 50)
+        server.sendto(wire[:2] + answer, target)
+        entry.step(0.1)
+        self.assertTrue(select.select([client], [], [], 0)[0], "valid compressed reply lost")
+        self.assertEqual(client.recv(4096), packet[:2] + answer)
+
+    def test_entry_does_not_retry_an_uncertain_reply(self):
+        from unittest.mock import patch
+
+        entry = self.entry()
+        q = self.dns["build_dns_query"]("beta.example", "A", 90)
+        client = self.dispatch(entry, q)
+        server = self.workers["dmit"]
+        wire, addr = server.recvfrom(4096)
+        server.sendto(self.answer(wire, 1), addr)
+        with patch.object(socket.socket, "sendto", side_effect=BlockingIOError) as send:
+            entry.step(0.1)
+            entry.step(0)
+            self.assertEqual(send.call_count, 1, "uncertain delivery retried")
+        self.assert_quiet(client, server)
+        self.assertFalse(entry._pending, "uncertain reply retained")
+
+    def test_entry_reports_failure_without_echoing_extensions(self):
+        entry = self.entry()
+        q = self.dns["build_dns_query"]("alpha.example", "A", 19)
+        opt = struct.pack("!BHHIH", 0, 41, 1232, 0x8000, 0)
+        query = q[:2] + b"\x01\x30" + q[4:10] + b"\0\1" + q[12:] + opt
+        client = self.dispatch(entry, query)
+        server = self.workers["zoro"]
+        request, addr = server.recvfrom(4096)
+        reply = request[:2] + b"\x81\x90" + request[4:]
+        server.sendto(reply, addr)
+        entry.step(0.1)
+        self.assertEqual(client.recv(4096), q[:2] + reply[2:])
+        self.pool.close("zoro")
+        blocked = self.dispatch(entry, query)
+        self.assertEqual(blocked.recv(4096), q[:2] + b"\x81\x92" + q[4:], "invalid failure header")
+        self.assert_quiet(*self.workers.values())
+
+    def test_entry_fails_an_unreachable_worker_without_losing_the_peer(self):
+        entry = self.entry(limit=1)
+        q = self.dns["build_dns_query"]("alpha.example", "A", 12)
+        self.workers["zoro"].close()
+        client = self.dispatch(entry, q)
+        entry.step(0.2)
+        self.assert_refused(client, q)
+        self.assertFalse(entry._pending, "failed worker socket retained")
+        other = self.dns["build_dns_query"]("beta.example", "A", 12)
+        client = self.dispatch(entry, other)
+        peer = self.workers["dmit"]
+        wire, addr = peer.recvfrom(4096)
+        peer.sendto(self.answer(wire, 9), addr)
+        entry.step(0.1)
+        self.assertEqual(client.recv(4096), self.answer(other, 9))
 
     def test_exit_must_retire_before_replacement(self):
         self.start_pair()
